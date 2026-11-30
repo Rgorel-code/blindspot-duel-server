@@ -5,7 +5,7 @@
    The server relays positions, owns the clock and the result. Each side reports its own moves (the guard "caught",
    the thief "loot"/"escape") and the server checks them: thief speed, escape only at the map edge, time between
    lootings, and a catch only when the searchlight or a camera was really near the thief. */
-const VER = 4, SETUP_MS = 20000, DUR_MS = 180000, MAX_LOOT = 3;
+const VER = 5, SETUP_MS = 30000, DUR_MS = 180000, MAX_LOOT = 3;
 const MAPS = [{ w: 768, h: 1120 }, { w: 768, h: 1120 }];          // village, market (world px)
 const CAMR = { bullet: 6.5 * 32, dome: 3 * 32, ptz: 7 * 32 };
 const MAX_SPEED = 120, EDGE = 48, LOOT_GAP = 2500;
@@ -88,86 +88,116 @@ export class Rank {
 
 /* one duel room */
 export class Room {
-  constructor(ctx, env) { this.ctx = ctx; this.env = env; this.p = []; this.st = null; }
+  /* a match = 2 rounds with swapped roles. Each round: 30 s setup (characters, cameras, barriers), 3 min night.
+     The thief banks what he carries out; caught or out of time = 0. Higher bank wins; ties: loot in the bag when caught,
+     then the longer survival / faster escape; a full tie is a draw. */
+  constructor(ctx, env) { this.ctx = ctx; this.env = env; this.p = []; this.st = null; this.m = null; }
   send(ws, o) { try { ws.send(json(o)); } catch (e) {} }
   other(ws) { return this.p.find(x => x.ws !== ws); }
   me(ws) { return this.p.find(x => x.ws === ws); }
   async fetch(req) {
     const pair = new WebSocketPair(), [client, server] = Object.values(pair);
     server.accept();
-    if (this.p.length >= 2 || (this.st && this.st.over)) { this.send(server, { t: 'full' }); server.close(1000, 'full'); return new Response(null, { status: 101, webSocket: client }); }
+    if (this.p.length >= 2 || (this.m && this.m.over)) { this.send(server, { t: 'full' }); server.close(1000, 'full'); return new Response(null, { status: 101, webSocket: client }); }
     const q = new URL(req.url).searchParams;
-    const pl = { ws: server, name: clean(q.get('n') || 'Hráč', 16), id: clean(q.get('id'), 24), role: null };
+    const pl = { ws: server, name: clean(q.get('n') || 'Hráč', 16), id: clean(q.get('id'), 24), role: null, score: null };
     this.p.push(pl);
     server.addEventListener('message', ev => this.onMsg(server, ev.data));
     server.addEventListener('close', () => this.onLeave(server));
     server.addEventListener('error', () => this.onLeave(server));
-    if (this.p.length === 2) this.start(); else this.send(server, { t: 'wait' });
+    if (this.p.length === 2) { this.m = { round: 0, g: Math.random() < .5 ? 0 : 1, seed: Math.floor(Math.random() * 1e9), di: Math.floor(Math.random() * MAPS.length), over: false }; this.startRound(); }
+    else this.send(server, { t: 'wait' });
     return new Response(null, { status: 101, webSocket: client });
   }
-  start() {
-    const g = Math.random() < .5 ? 0 : 1;
+  startRound() {
+    const m = this.m; m.round++; const g = m.round === 1 ? m.g : 1 - m.g;
     this.p[g].role = 'guard'; this.p[1 - g].role = 'thief';
-    const now = Date.now(), di = Math.floor(Math.random() * MAPS.length);
-    this.st = { seed: Math.floor(Math.random() * 1e9), di, t0: now, play: now + SETUP_MS, end: now + SETUP_MS + DUR_MS, loot: 0, lootAt: 0, over: false, cams: [], pos: null, spot: null, bad: 0, spray: {}, decoys: 0, radar: 0 };
-    for (const p of this.p) this.send(p.ws, { t: 'start', v: VER, role: p.role, opp: this.other(p.ws).name, seed: this.st.seed, di, setup: SETUP_MS, dur: DUR_MS, maxLoot: MAX_LOOT, now });
+    const now = Date.now();
+    this.st = { t0: now, play: now + SETUP_MS, end: now + SETUP_MS + DUR_MS, bag: 0, doors: new Set(), lootAt: 0, over: false, played: false, cams: [], bars: [], chars: {}, pos: null, spot: null, bad: 0, spray: {}, decoys: 0, radar: 0 };
+    for (const p of this.p) { const o = this.other(p.ws); this.send(p.ws, { t: 'start', v: VER, round: m.round, rounds: 2, role: p.role, opp: o.name, seed: m.seed, di: m.di, setup: SETUP_MS, dur: DUR_MS, mine: p.score, theirs: o.score, now }); }
     this.ctx.storage.setAlarm(this.st.play);
   }
   async alarm() {
-    if (!this.st || this.st.over) return;
+    const st = this.st; if (!st || !this.m || this.m.over) return;
     const now = Date.now();
-    if (!this.st.played && now >= this.st.play - 50) {
-      this.st.played = true;
-      for (const p of this.p) this.send(p.ws, { t: 'play', cams: this.st.cams });
-      this.ctx.storage.setAlarm(this.st.end);
+    if (st.next && now >= st.next - 50) { st.next = 0; return this.startRound(); }
+    if (st.over) return;
+    if (!st.played && now >= st.play - 50) {
+      st.played = true;
+      for (const p of this.p) this.send(p.ws, { t: 'play', cams: st.cams, bars: st.bars, chars: st.chars });
+      this.ctx.storage.setAlarm(st.end);
       return;
     }
-    if (now >= this.st.end - 50) this.finish('guard', 'time');
+    if (now >= st.end - 50) this.endRound(false, 'time');
   }
-  nearThief(st) {                       // was the searchlight or a camera really near the thief?
+  thief() { return this.p.find(p => p.role === 'thief'); }
+  nearThief(st) {                       // a catch counts only with the searchlight on the thief
     const t = st.pos; if (!t) return false;
-    if (st.spot && st.spot.on && Math.hypot(st.spot.x - t.x, st.spot.y - (t.y - 14)) < 90) return true;
-    const now = Date.now();
-    for (let i = 0; i < st.cams.length; i++) { const c = st.cams[i]; if ((st.spray[i] || 0) > now) continue; const px = c[0] * 32 + 16, py = c[1] * 32 + 14; if (Math.hypot(px - t.x, py - t.y) < (CAMR[c[3]] || 200) + 40) return true; }
-    return false;
+    return !!(st.spot && st.spot.on && Math.hypot(st.spot.x - t.x, st.spot.y - (t.y - 14)) < 100);
   }
   onMsg(ws, data) {
     let m; try { m = JSON.parse(data); } catch (e) { return; }
-    const me = this.me(ws), op = this.other(ws), st = this.st; if (!me || !st || st.over) return;
+    const me = this.me(ws), op = this.other(ws), st = this.st; if (!me || !st || st.over || !this.m || this.m.over) return;
     if (m.t === 'ping') return this.send(ws, { t: 'pong', c: m.c, now: Date.now() });
+    if (m.t === 'pick' && !st.played) { const c = clean(m.c, 12); st.chars[me.role] = c; return; }
     if (me.role === 'guard') {
-      if (m.t === 'cams' && !st.played && Array.isArray(m.cams)) { st.cams = m.cams.slice(0, 4).map(c => [c[0] | 0, c[1] | 0, +c[2] || 0, ['bullet', 'dome', 'ptz'].includes(c[3]) ? c[3] : 'bullet']); return; }
-      if (m.t === 'spot') { st.spot = { x: +m.x || 0, y: +m.y || 0, on: !!m.on }; if (op) this.send(op.ws, { t: 'spot', x: st.spot.x, y: st.spot.y, on: st.spot.on }); return; }
+      if (m.t === 'cams' && Array.isArray(m.cams) && (!st.played || m.move)) { st.cams = m.cams.slice(0, 7).map(c => [c[0] | 0, c[1] | 0, +c[2] || 0, ['bullet', 'dome', 'ptz'].includes(c[3]) ? c[3] : 'bullet']); if (st.played && op) this.send(op.ws, { t: 'cams', cams: st.cams }); return; }
+      if (m.t === 'bars' && !st.played && Array.isArray(m.bars)) { st.bars = m.bars.slice(0, 2).map(v => v | 0); return; }
+      if (m.t === 'spot') { st.spot = { x: +m.x || 0, y: +m.y || 0, on: !!m.on }; if (op) this.send(op.ws, { t: 'spot', x: st.spot.x, y: st.spot.y, on: st.spot.on, w: m.w ? 1 : 0 }); return; }
       if (m.t === 'flash' && op) return this.send(op.ws, { t: 'flash' });
-      if (m.t === 'act' && st.played && m.k === 'radar' && st.radar < 2) { st.radar++; if (op) this.send(op.ws, { t: 'act', k: 'radar' }); return; }
-      if (m.t === 'caught' && st.played) { if (this.nearThief(st)) return this.finish('guard', 'caught'); st.bad++; return; }
+      if (m.t === 'act' && st.played) {
+        if (m.k === 'radar' && st.radar < 3) { st.radar++; if (op) this.send(op.ws, { t: 'act', k: 'radar' }); }
+        if (m.k === 'dog' && op) this.send(op.ws, { t: 'act', k: 'dog', x: Math.round(+m.x || 0), y: Math.round(+m.y || 0) });
+        if (m.k === 'reveal' && op) this.send(op.ws, { t: 'act', k: 'reveal' });
+        return;
+      }
+      if (m.t === 'caught' && st.played) { if (this.nearThief(st)) return this.endRound(false, 'caught'); st.bad++; return; }
     } else {
       if (m.t === 'pos') {
-        const now = Date.now(), x = +m.x || 0, y = +m.y || 0, mp = MAPS[st.di];
-        if (st.pos && st.played) { const dt = Math.max(.05, (now - st.pos.t) / 1000), sp = Math.hypot(x - st.pos.x, y - st.pos.y) / dt; if (sp > MAX_SPEED * 1.6 && dt < 2) { st.bad++; if (st.bad > 6) return this.finish('guard', 'cheat'); } }
+        const now = Date.now(), x = +m.x || 0, y = +m.y || 0, mp = MAPS[this.m.di];
+        if (st.pos && st.played) { const dt = Math.max(.05, (now - st.pos.t) / 1000), sp = Math.hypot(x - st.pos.x, y - st.pos.y) / dt; if (sp > MAX_SPEED * 1.9 && dt < 2) { st.bad++; if (st.bad > 8) return this.endRound(false, 'cheat'); } }
         st.pos = { x: Math.max(0, Math.min(mp.w, x)), y: Math.max(0, Math.min(mp.h, y)), t: now };
-        if (op) this.send(op.ws, { t: 'pos', x: st.pos.x, y: st.pos.y, d: m.d, m: m.m, s: m.s });
+        if (op) this.send(op.ws, { t: 'pos', x: st.pos.x, y: st.pos.y, d: m.d, m: m.m, s: m.s, h: m.h ? 1 : 0 });
         return;
       }
       if (m.t === 'act' && st.played) {                         // thief tricks: checked, then relayed to the guard
         const k = m.k, t = st.pos, num = v => Math.round(+v || 0);
         if (k === 'hide') { if (op) this.send(op.ws, { t: 'act', k, on: m.on ? 1 : 0 }); return; }
         if (k === 'sprint') { if (op) this.send(op.ws, { t: 'act', k }); return; }
+        if (k === 'hack') { const until = Date.now() + 6000; st.cams.forEach((c, i) => st.spray[i] = until); if (op) this.send(op.ws, { t: 'act', k }); return; }
         if (k === 'noise') { if (t && Math.hypot(num(m.x) - t.x, num(m.y) - t.y) < 7 * 32 + 40 && op) this.send(op.ws, { t: 'act', k, x: num(m.x), y: num(m.y) }); return; }
         if (k === 'decoy') { if (st.decoys < 2 && t) { st.decoys++; if (op) this.send(op.ws, { t: 'act', k, x: t.x, y: t.y, s: num(m.s) }); } return; }
-        if (k === 'spray') { const i = m.i | 0, c = st.cams[i]; if (c && t && Math.hypot(c[0] * 32 + 16 - t.x, c[1] * 32 + 14 - (t.y - 14)) < 2.6 * 32 + 24) { st.spray[i] = Date.now() + 15000; if (op) this.send(op.ws, { t: 'act', k, i }); } return; }
+        if (k === 'spray') { const i = m.i | 0, c = st.cams[i]; if (c && t && Math.hypot(c[0] * 32 + 16 - t.x, c[1] * 32 + 14 - (t.y - 14)) < 3.4 * 32 + 24) { st.spray[i] = Date.now() + 15000; if (op) this.send(op.ws, { t: 'act', k, i }); } return; }
         return;
       }
-      if (m.t === 'loot' && st.played && st.loot < MAX_LOOT) {
-        const now = Date.now(); if (now - st.lootAt < LOOT_GAP) return; st.lootAt = now; st.loot++;
-        if (op) this.send(op.ws, { t: 'loot', n: st.loot, door: m.door }); this.send(ws, { t: 'loot', n: st.loot, door: m.door }); return;
+      if (m.t === 'loot' && st.played) {
+        const now = Date.now(), v = [50, 100, 250].includes(m.v | 0) ? (m.v | 0) : 50, d = m.door | 0;
+        if (st.doors.has(d) || st.doors.size >= 10 || now - st.lootAt < 1800) return;
+        st.doors.add(d); st.lootAt = now; st.bag += v;
+        const o = { t: 'loot', n: st.doors.size, door: d, v, bag: st.bag };
+        if (op) this.send(op.ws, o); this.send(ws, o); return;
       }
-      if (m.t === 'escape' && st.played && st.loot > 0) {
-        const t = st.pos, mp = MAPS[st.di];
-        if (t && (t.x < EDGE || t.y < EDGE + 24 || t.x > mp.w - EDGE || t.y > mp.h - EDGE)) return this.finish('thief', 'escape');
+      if (m.t === 'escape' && st.played && st.bag > 0) {
+        const t = st.pos, mp = MAPS[this.m.di];
+        if (t && (t.x < EDGE || t.y < EDGE + 24 || t.x > mp.w - EDGE || t.y > mp.h - EDGE)) return this.endRound(true, 'escape');
         return;
       }
     }
+  }
+  endRound(escaped, why) {
+    const st = this.st; if (st.over) return; st.over = true;
+    const th = this.thief(), time = Math.round((Math.min(Date.now(), st.end) - st.play) / 1000);
+    if (th) th.score = { bank: escaped ? st.bag : 0, bag: st.bag, time, esc: escaped ? 1 : 0, why };
+    for (const p of this.p) this.send(p.ws, { t: 'rend', round: this.m.round, thief: th ? th.name : '', you: p === th, bank: escaped ? st.bag : 0, bag: st.bag, time, why });
+    if (this.m.round < 2) { st.next = Date.now() + 7000; this.ctx.storage.setAlarm(st.next); }
+    else this.finish();
+  }
+  better(a, b) {                        // > 0 when score a beats score b
+    if (!a || !b) return a ? 1 : b ? -1 : 0;
+    if (a.bank !== b.bank) return a.bank - b.bank;
+    if (a.bank > 0) return b.time - a.time;              // both escaped with the same bank: faster wins
+    if (a.bag !== b.bag) return a.bag - b.bag;           // both caught: more in the bag
+    return a.time - b.time;                              // then who lasted longer
   }
   async rank(win, lose) {
     try {
@@ -176,19 +206,20 @@ export class Room {
       return await r.json();
     } catch (e) { return null; }
   }
-  async finish(win, why) {
-    if (this.st.over) return; this.st.over = true; this.ctx.storage.deleteAlarm();
-    const W = this.p.find(p => p.role === win), L = this.p.find(p => p.role !== win);
-    const r = await this.rank(W, L);
-    for (const p of this.p) this.send(p.ws, { t: 'end', win, why, you: p.role === win, loot: this.st.loot, elo: r ? (p === W ? r.win : r.lose) : null, d: r ? (p === W ? r.d : -r.d) : null });
+  async finish() {
+    if (this.m.over) return; this.m.over = true; this.ctx.storage.deleteAlarm();
+    const [A, B] = this.p, c = this.better(A && A.score, B && B.score);
+    const W = c > 0 ? A : c < 0 ? B : null, L = W ? (W === A ? B : A) : null;
+    const r = W ? await this.rank(W, L) : null;
+    for (const p of this.p) { const o = this.other(p.ws); this.send(p.ws, { t: 'end', why: 'match', draw: !W, you: p === W, mine: p.score, theirs: o ? o.score : null, opp: o ? o.name : '', elo: r ? (p === W ? r.win : r.lose) : null, d: r ? (p === W ? r.d : -r.d) : null }); }
     for (const p of this.p) try { p.ws.close(1000, 'over'); } catch (e) {}
   }
   async onLeave(ws) {
     const me = this.me(ws); this.p = this.p.filter(x => x.ws !== ws);
-    if (!this.st || this.st.over) return;
-    const op = this.p[0]; this.st.over = true; this.ctx.storage.deleteAlarm();
-    const r = op ? await this.rank(op, me) : null;          // leaving a duel counts as a loss
-    if (op) { this.send(op.ws, { t: 'end', win: op.role, why: 'left', you: true, loot: this.st.loot, elo: r ? r.win : null, d: r ? r.d : null }); try { op.ws.close(1000, 'over'); } catch (e) {} }
+    if (!this.m || this.m.over) return;
+    const op = this.p[0]; this.m.over = true; this.ctx.storage.deleteAlarm();
+    const r = op ? await this.rank(op, me) : null;          // leaving a match counts as a loss
+    if (op) { this.send(op.ws, { t: 'end', why: 'left', you: true, elo: r ? r.win : null, d: r ? r.d : null }); try { op.ws.close(1000, 'over'); } catch (e) {} }
   }
 }
 
@@ -206,7 +237,7 @@ export class Street {
       if (req.method === 'POST' && p.length === 0) {                 // publish / update my street
         const b = await req.json(), id = clean(b.id, 24), name = clean(b.name || 'Hráč', 16), di = Math.max(0, Math.min(MAPS.length - 1, b.di | 0));
         if (!id || !Array.isArray(b.cams) || !b.cams.length) return reply({ err: 'bad' }, 400);
-        const mp = MAPS[di], cams = b.cams.slice(0, 4).map(c => [Math.max(0, Math.min(mp.w / 32 - 1, c[0] | 0)), Math.max(0, Math.min(mp.h / 32 - 1, c[1] | 0)), +(+c[2] || 0).toFixed(3), ['bullet', 'dome', 'ptz'].includes(c[3]) ? c[3] : 'bullet']);
+        const mp = MAPS[di], cams = b.cams.slice(0, 7).map(c => [Math.max(0, Math.min(mp.w / 32 - 1, c[0] | 0)), Math.max(0, Math.min(mp.h / 32 - 1, c[1] | 0)), +(+c[2] || 0).toFixed(3), ['bullet', 'dome', 'ptz'].includes(c[3]) ? c[3] : 'bullet']);
         const old = [...this.sql.exec('SELECT code FROM s WHERE owner=?', id)][0];
         const cd = old ? old.code : code();
         if (old) this.sql.exec('UPDATE s SET name=?, di=?, cams=?, plays=0, wins=0, upd=? WHERE owner=?', name, di, json(cams), Date.now(), id);
