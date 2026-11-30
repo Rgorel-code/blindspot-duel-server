@@ -1,0 +1,8 @@
+{
+  "name": "blindspot-duel-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Live 1v1 duel rooms for Blindspot Bandits (guard vs thief) on Cloudflare Workers + Durable Objects",
+  "scripts": { "dev": "wrangler dev", "deploy": "wrangler deploy" },
+  "devDependencies": { "wrangler": "^4" }
+}
