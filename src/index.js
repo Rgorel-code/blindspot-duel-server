@@ -5,11 +5,13 @@
    The server relays positions, owns the clock and the result. Each side reports its own moves (the guard "caught",
    the thief "loot"/"escape") and the server checks them: thief speed, escape only at the map edge, time between
    lootings, and a catch only when the searchlight or a camera was really near the thief. */
-const VER = 2, SETUP_MS = 20000, DUR_MS = 180000, MAX_LOOT = 3;
+const VER = 3, SETUP_MS = 20000, DUR_MS = 180000, MAX_LOOT = 3;
 const MAPS = [{ w: 768, h: 1120 }, { w: 768, h: 1120 }];          // village, market (world px)
 const CAMR = { bullet: 6.5 * 32, dome: 3 * 32, ptz: 7 * 32 };
 const MAX_SPEED = 120, EDGE = 48, LOOT_GAP = 2500;
 const json = (o) => JSON.stringify(o);
+const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type' };
+const reply = (o, st = 200) => new Response(json(o), { status: st, headers: { ...CORS, 'content-type': 'application/json' } });
 const code = () => { const a = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let s = ''; for (let i = 0; i < 5; i++) s += a[Math.floor(Math.random() * a.length)]; return s; };
 const clean = (s, n) => String(s || '').replace(/[<>&"]/g, '').slice(0, n);
 
@@ -17,6 +19,10 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     if (url.pathname === '/' || url.pathname === '/health') return new Response('blindspot duel ok v' + VER, { headers: { 'content-type': 'text/plain', 'access-control-allow-origin': '*' } });
+    if (url.pathname.startsWith('/street')) {                       // "My street": async raids on other players' camera layouts (plain HTTPS + CORS)
+      if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      return env.STREET.get(env.STREET.idFromName('global')).fetch(req);
+    }
     if (req.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 });
     if (url.pathname === '/lobby') return env.LOBBY.get(env.LOBBY.idFromName('lobby')).fetch(req);
     if (url.pathname === '/rank') return env.RANK.get(env.RANK.idFromName('global')).fetch(req);
@@ -172,5 +178,54 @@ export class Room {
     const op = this.p[0]; this.st.over = true; this.ctx.storage.deleteAlarm();
     const r = op ? await this.rank(op, me) : null;          // leaving a duel counts as a loss
     if (op) { this.send(op.ws, { t: 'end', win: op.role, why: 'left', you: true, loot: this.st.loot, elo: r ? r.win : null, d: r ? r.d : null }); try { op.ws.close(1000, 'over'); } catch (e) {} }
+  }
+}
+
+/* "My street": every player can publish one camera layout (map + up to 4 cameras) under a short code.
+   Others raid it as the thief against those cameras; the street counts raids and defences. */
+export class Street {
+  constructor(ctx, env) {
+    this.ctx = ctx; this.env = env; this.sql = ctx.storage.sql;
+    this.sql.exec('CREATE TABLE IF NOT EXISTS s (code TEXT PRIMARY KEY, owner TEXT UNIQUE, name TEXT, di INTEGER, cams TEXT, plays INTEGER, wins INTEGER, upd INTEGER)');
+  }
+  row(r) { return r ? { code: r.code, name: r.name, di: r.di, cams: JSON.parse(r.cams), plays: r.plays, wins: r.wins } : null; }
+  async fetch(req) {
+    const url = new URL(req.url), p = url.pathname.replace(/^\/street\/?/, '').split('/').filter(Boolean);
+    try {
+      if (req.method === 'POST' && p.length === 0) {                 // publish / update my street
+        const b = await req.json(), id = clean(b.id, 24), name = clean(b.name || 'Hráč', 16), di = Math.max(0, Math.min(MAPS.length - 1, b.di | 0));
+        if (!id || !Array.isArray(b.cams) || !b.cams.length) return reply({ err: 'bad' }, 400);
+        const mp = MAPS[di], cams = b.cams.slice(0, 4).map(c => [Math.max(0, Math.min(mp.w / 32 - 1, c[0] | 0)), Math.max(0, Math.min(mp.h / 32 - 1, c[1] | 0)), +(+c[2] || 0).toFixed(3), ['bullet', 'dome', 'ptz'].includes(c[3]) ? c[3] : 'bullet']);
+        const old = [...this.sql.exec('SELECT code FROM s WHERE owner=?', id)][0];
+        const cd = old ? old.code : code();
+        if (old) this.sql.exec('UPDATE s SET name=?, di=?, cams=?, plays=0, wins=0, upd=? WHERE owner=?', name, di, json(cams), Date.now(), id);
+        else this.sql.exec('INSERT INTO s (code,owner,name,di,cams,plays,wins,upd) VALUES (?,?,?,?,?,?,?,?)', cd, id, name, di, json(cams), 0, 0, Date.now());
+        return reply({ code: cd });
+      }
+      if (req.method === 'GET' && p[0] === 'random') {
+        const not = clean(url.searchParams.get('not'), 24);
+        const r = [...this.sql.exec('SELECT * FROM s WHERE owner<>? ORDER BY RANDOM() LIMIT 1', not || '-')][0];
+        return reply(this.row(r) || { err: 'none' }, r ? 200 : 404);
+      }
+      if (req.method === 'GET' && p[0] === 'top') {
+        const top = [...this.sql.exec('SELECT code,name,plays,wins FROM s WHERE plays>=3 ORDER BY (wins*1.0/plays) DESC, plays DESC LIMIT 10')];
+        return reply({ top });
+      }
+      if (req.method === 'GET' && p[0] === 'mine') {
+        const r = [...this.sql.exec('SELECT * FROM s WHERE owner=?', clean(url.searchParams.get('id'), 24))][0];
+        return reply(this.row(r) || {});
+      }
+      if (p[0] && /^[A-Z0-9]{4,8}$/.test(p[0])) {
+        const cd = p[0];
+        if (req.method === 'POST' && p[1] === 'result') {
+          const b = await req.json();
+          this.sql.exec('UPDATE s SET plays=plays+1, wins=wins+? WHERE code=?', b.escaped ? 0 : 1, cd);
+          return reply({ ok: true });
+        }
+        const r = [...this.sql.exec('SELECT * FROM s WHERE code=?', cd)][0];
+        return reply(this.row(r) || { err: 'none' }, r ? 200 : 404);
+      }
+    } catch (e) { return reply({ err: 'bad' }, 400); }
+    return reply({ err: 'none' }, 404);
   }
 }

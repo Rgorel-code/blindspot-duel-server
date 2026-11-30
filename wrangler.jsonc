@@ -7,12 +7,14 @@
     "bindings": [
       { "name": "LOBBY", "class_name": "Lobby" },
       { "name": "ROOM", "class_name": "Room" },
-      { "name": "RANK", "class_name": "Rank" }
+      { "name": "RANK", "class_name": "Rank" },
+      { "name": "STREET", "class_name": "Street" }
     ]
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["Lobby", "Room"] },
-    { "tag": "v2", "new_sqlite_classes": ["Rank"] }
+    { "tag": "v2", "new_sqlite_classes": ["Rank"] },
+    { "tag": "v3", "new_sqlite_classes": ["Street"] }
   ],
   "observability": { "enabled": true }
 }
