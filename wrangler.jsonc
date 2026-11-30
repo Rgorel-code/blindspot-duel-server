@@ -6,11 +6,13 @@
   "durable_objects": {
     "bindings": [
       { "name": "LOBBY", "class_name": "Lobby" },
-      { "name": "ROOM", "class_name": "Room" }
+      { "name": "ROOM", "class_name": "Room" },
+      { "name": "RANK", "class_name": "Rank" }
     ]
   },
   "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["Lobby", "Room"] }
+    { "tag": "v1", "new_sqlite_classes": ["Lobby", "Room"] },
+    { "tag": "v2", "new_sqlite_classes": ["Rank"] }
   ],
   "observability": { "enabled": true }
 }
