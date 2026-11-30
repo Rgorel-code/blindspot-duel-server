@@ -5,7 +5,7 @@
    The server relays positions, owns the clock and the result. Each side reports its own moves (the guard "caught",
    the thief "loot"/"escape") and the server checks them: thief speed, escape only at the map edge, time between
    lootings, and a catch only when the searchlight or a camera was really near the thief. */
-const VER = 5, SETUP_MS = 30000, DUR_MS = 180000, MAX_LOOT = 3;
+const VER = 6, SETUP_MS = 30000, DUR_MS = 180000, MAX_LOOT = 3;
 const MAPS = [{ w: 768, h: 1120 }, { w: 768, h: 1120 }];          // village, market (world px)
 const CAMR = { bullet: 6.5 * 32, dome: 3 * 32, ptz: 7 * 32 };
 const MAX_SPEED = 120, EDGE = 48, LOOT_GAP = 2500;
@@ -23,6 +23,7 @@ export default {
       if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
       return env.STREET.get(env.STREET.idFromName('global')).fetch(req);
     }
+    if (url.pathname === '/town') { const r = await env.RANK.get(env.RANK.idFromName('global')).fetch('https://rank/town?di=' + (url.searchParams.get('di') | 0)); return new Response(await r.text(), { headers: { 'content-type': 'application/json', 'access-control-allow-origin': '*' } }); }
     if (req.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 });
     if (url.pathname === '/lobby') return env.LOBBY.get(env.LOBBY.idFromName('lobby')).fetch(req);
     if (url.pathname === '/rank') return env.RANK.get(env.RANK.idFromName('global')).fetch(req);
@@ -58,6 +59,8 @@ export class Rank {
   constructor(ctx, env) {
     this.ctx = ctx; this.env = env; this.sql = ctx.storage.sql;
     this.sql.exec('CREATE TABLE IF NOT EXISTS p (id TEXT PRIMARY KEY, name TEXT, elo REAL, w INTEGER, l INTEGER, upd INTEGER)');
+    this.sql.exec('CREATE TABLE IF NOT EXISTS td (wk INTEGER, di INTEGER, door INTEGER, n INTEGER, PRIMARY KEY (wk, di, door))');
+    this.sql.exec('CREATE TABLE IF NOT EXISTS tg (wk INTEGER, di INTEGER, id TEXT, name TEXT, n INTEGER, PRIMARY KEY (wk, di, id))');
   }
   get(id, name) {
     const r = [...this.sql.exec('SELECT id,name,elo,w,l FROM p WHERE id=?', id)][0];
@@ -66,7 +69,19 @@ export class Rank {
     return { id, name, elo: 1000, w: 0, l: 0 };
   }
   async fetch(req) {
-    const url = new URL(req.url);
+    const url = new URL(req.url), wk = Math.floor((Date.now() / 86400000 + 3) / 7);   // weeks start on Monday
+    if (url.pathname === '/town' && req.method === 'POST') {          // from a Room after each round: {di, doors:[...], guard:{id,name}|null}
+      const b = await req.json(), di = b.di | 0;
+      for (const d of (b.doors || []).slice(0, 10)) this.sql.exec('INSERT INTO td (wk,di,door,n) VALUES (?,?,?,1) ON CONFLICT(wk,di,door) DO UPDATE SET n=n+1', wk, di, d | 0);
+      if (b.guard && b.guard.id) this.sql.exec('INSERT INTO tg (wk,di,id,name,n) VALUES (?,?,?,?,1) ON CONFLICT(wk,di,id) DO UPDATE SET n=n+1, name=excluded.name', wk, di, b.guard.id, b.guard.name || '');
+      return Response.json({});
+    }
+    if (url.pathname === '/town') {
+      const di = url.searchParams.get('di') | 0, doors = {};let robbed = 0;
+      for (const r of this.sql.exec('SELECT door,n FROM td WHERE wk=? AND di=?', wk, di)) { doors[r.door] = r.n; robbed += r.n; }
+      const best = [...this.sql.exec('SELECT name,n FROM tg WHERE wk=? AND di=? ORDER BY n DESC LIMIT 1', wk, di)][0];
+      return Response.json({ wk, di, robbed, doors, best: best ? { name: best.name, n: best.n } : null });
+    }
     if (url.pathname === '/result' && req.method === 'POST') {     // from a Room: {win:{id,name}, lose:{id,name}}
       const b = await req.json(); if (!b.win || !b.lose || !b.win.id || !b.lose.id || b.win.id === b.lose.id) return Response.json({});
       const W = this.get(b.win.id, b.win.name), L = this.get(b.lose.id, b.lose.name);
@@ -113,7 +128,7 @@ export class Room {
     const m = this.m; m.round++; const g = m.round === 1 ? m.g : 1 - m.g;
     this.p[g].role = 'guard'; this.p[1 - g].role = 'thief';
     const now = Date.now();
-    this.st = { t0: now, play: now + SETUP_MS, end: now + SETUP_MS + DUR_MS, bag: 0, doors: new Set(), lootAt: 0, over: false, played: false, cams: [], bars: [], chars: {}, pos: null, spot: null, bad: 0, spray: {}, decoys: 0, radar: 0 };
+    this.st = { t0: now, play: now + SETUP_MS, end: now + SETUP_MS + DUR_MS, bag: 0, doors: new Set(), lootAt: 0, over: false, played: false, cams: [], bars: [], chars: {}, pos: null, spot: null, bad: 0, spray: {}, decoys: 0, radar: 0, lay: {}, layout: null };
     for (const p of this.p) { const o = this.other(p.ws); this.send(p.ws, { t: 'start', v: VER, round: m.round, rounds: 2, role: p.role, opp: o.name, seed: m.seed, di: m.di, setup: SETUP_MS, dur: DUR_MS, mine: p.score, theirs: o.score, now }); }
     this.ctx.storage.setAlarm(this.st.play);
   }
@@ -123,7 +138,7 @@ export class Room {
     if (st.next && now >= st.next - 50) { st.next = 0; return this.startRound(); }
     if (st.over) return;
     if (!st.played && now >= st.play - 50) {
-      st.played = true;
+      st.played = true;st.bars = st.bars.slice(0, st.chars.guard === 'patrol' ? 2 : 1);
       for (const p of this.p) this.send(p.ws, { t: 'play', cams: st.cams, bars: st.bars, chars: st.chars });
       this.ctx.storage.setAlarm(st.end);
       return;
@@ -140,6 +155,12 @@ export class Room {
     const me = this.me(ws), op = this.other(ws), st = this.st; if (!me || !st || st.over || !this.m || this.m.over) return;
     if (m.t === 'ping') return this.send(ws, { t: 'pong', c: m.c, now: Date.now() });
     if (m.t === 'pick' && !st.played) { const c = clean(m.c, 12); st.chars[me.role] = c; return; }
+    if (m.t === 'layout' && !st.played && Array.isArray(m.houses) && Array.isArray(m.exits)) {   // both clients derive the same layout from the seed
+      st.lay[me.role] = { h: m.h | 0, houses: m.houses.slice(0, 10).map(a => [a[0] | 0, a[1] | 0, a[2] | 0, [50, 100, 250].includes(a[3] | 0) ? a[3] | 0 : 50]), exits: m.exits.slice(0, 6).map(e => (Array.isArray(e) ? e : []).slice(0, 24).map(q => [q[0] | 0, q[1] | 0])) };
+      const g = st.lay.guard, t = st.lay.thief;
+      if (g && t) { if (g.h === t.h) st.layout = g; else this.m.unranked = true; }
+      return;
+    }
     if (me.role === 'guard') {
       if (m.t === 'cams' && Array.isArray(m.cams) && (!st.played || m.move)) { st.cams = m.cams.slice(0, 7).map(c => [c[0] | 0, c[1] | 0, +c[2] || 0, ['bullet', 'dome', 'ptz'].includes(c[3]) ? c[3] : 'bullet']); if (st.played && op) this.send(op.ws, { t: 'cams', cams: st.cams }); return; }
       if (m.t === 'bars' && !st.played && Array.isArray(m.bars)) { st.bars = m.bars.slice(0, 2).map(v => v | 0); return; }
@@ -171,15 +192,19 @@ export class Room {
         return;
       }
       if (m.t === 'loot' && st.played) {
-        const now = Date.now(), v = [50, 100, 250].includes(m.v | 0) ? (m.v | 0) : 50, d = m.door | 0;
+        const now = Date.now(), d = m.door | 0;let v = [50, 100, 250].includes(m.v | 0) ? (m.v | 0) : 50;
         if (st.doors.has(d) || st.doors.size >= 10 || now - st.lootAt < 1800) return;
+        if (st.layout) { const h = st.layout.houses.find(a => a[0] === d), t = st.pos; if (!h || !t || Math.hypot(h[1] * 32 + 16 - t.x, (h[2] + 1) * 32 + 16 - t.y) > 3 * 32) { st.bad++; return; } v = h[3]; }
         st.doors.add(d); st.lootAt = now; st.bag += v;
         const o = { t: 'loot', n: st.doors.size, door: d, v, bag: st.bag };
         if (op) this.send(op.ws, o); this.send(ws, o); return;
       }
       if (m.t === 'escape' && st.played && st.bag > 0) {
-        const t = st.pos, mp = MAPS[this.m.di];
-        if (t && (t.x < EDGE || t.y < EDGE + 24 || t.x > mp.w - EDGE || t.y > mp.h - EDGE)) return this.endRound(true, 'escape');
+        const t = st.pos, mp = MAPS[this.m.di];if (!t) return;
+        if (st.layout) { const tx = Math.floor(t.x / 32), ty = Math.floor((t.y - 8) / 32);
+          const ok = st.layout.exits.some((e, i) => !st.bars.includes(i) && e.some(q => Math.abs(q[0] - tx) + Math.abs(q[1] - ty) <= 1));
+          if (ok) return this.endRound(true, 'escape'); st.bad++; return; }
+        if (t.x < EDGE || t.y < EDGE + 24 || t.x > mp.w - EDGE || t.y > mp.h - EDGE) return this.endRound(true, 'escape');
         return;
       }
     }
@@ -188,6 +213,7 @@ export class Room {
     const st = this.st; if (st.over) return; st.over = true;
     const th = this.thief(), time = Math.round((Math.min(Date.now(), st.end) - st.play) / 1000);
     if (th) th.score = { bank: escaped ? st.bag : 0, bag: st.bag, time, esc: escaped ? 1 : 0, why };
+    try { const gd = this.p.find(p => p.role === 'guard'); this.env.RANK.get(this.env.RANK.idFromName('global')).fetch('https://rank/town', { method: 'POST', body: json({ di: this.m.di, doors: [...st.doors], guard: why === 'caught' && gd ? { id: gd.id, name: gd.name } : null }) }).catch(() => {}); } catch (e) {}
     for (const p of this.p) this.send(p.ws, { t: 'rend', round: this.m.round, thief: th ? th.name : '', you: p === th, bank: escaped ? st.bag : 0, bag: st.bag, time, why });
     if (this.m.round < 2) { st.next = Date.now() + 7000; this.ctx.storage.setAlarm(st.next); }
     else this.finish();
@@ -210,8 +236,8 @@ export class Room {
     if (this.m.over) return; this.m.over = true; this.ctx.storage.deleteAlarm();
     const [A, B] = this.p, c = this.better(A && A.score, B && B.score);
     const W = c > 0 ? A : c < 0 ? B : null, L = W ? (W === A ? B : A) : null;
-    const r = W ? await this.rank(W, L) : null;
-    for (const p of this.p) { const o = this.other(p.ws); this.send(p.ws, { t: 'end', why: 'match', draw: !W, you: p === W, mine: p.score, theirs: o ? o.score : null, opp: o ? o.name : '', elo: r ? (p === W ? r.win : r.lose) : null, d: r ? (p === W ? r.d : -r.d) : null }); }
+    const r = W && !this.m.unranked ? await this.rank(W, L) : null;
+    for (const p of this.p) { const o = this.other(p.ws); this.send(p.ws, { t: 'end', why: 'match', draw: !W, you: p === W, mine: p.score, theirs: o ? o.score : null, opp: o ? o.name : '', unranked: this.m.unranked ? 1 : 0, elo: r ? (p === W ? r.win : r.lose) : null, d: r ? (p === W ? r.d : -r.d) : null }); }
     for (const p of this.p) try { p.ws.close(1000, 'over'); } catch (e) {}
   }
   async onLeave(ws) {
