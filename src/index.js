@@ -5,7 +5,7 @@
    The server relays positions, owns the clock and the result. Each side reports its own moves (the guard "caught",
    the thief "loot"/"escape") and the server checks them: thief speed, escape only at the map edge, time between
    lootings, and a catch only when the searchlight or a camera was really near the thief. */
-const VER = 3, SETUP_MS = 20000, DUR_MS = 180000, MAX_LOOT = 3;
+const VER = 4, SETUP_MS = 20000, DUR_MS = 180000, MAX_LOOT = 3;
 const MAPS = [{ w: 768, h: 1120 }, { w: 768, h: 1120 }];          // village, market (world px)
 const CAMR = { bullet: 6.5 * 32, dome: 3 * 32, ptz: 7 * 32 };
 const MAX_SPEED = 120, EDGE = 48, LOOT_GAP = 2500;
@@ -109,7 +109,7 @@ export class Room {
     const g = Math.random() < .5 ? 0 : 1;
     this.p[g].role = 'guard'; this.p[1 - g].role = 'thief';
     const now = Date.now(), di = Math.floor(Math.random() * MAPS.length);
-    this.st = { seed: Math.floor(Math.random() * 1e9), di, t0: now, play: now + SETUP_MS, end: now + SETUP_MS + DUR_MS, loot: 0, lootAt: 0, over: false, cams: [], pos: null, spot: null, bad: 0 };
+    this.st = { seed: Math.floor(Math.random() * 1e9), di, t0: now, play: now + SETUP_MS, end: now + SETUP_MS + DUR_MS, loot: 0, lootAt: 0, over: false, cams: [], pos: null, spot: null, bad: 0, spray: {}, decoys: 0, radar: 0 };
     for (const p of this.p) this.send(p.ws, { t: 'start', v: VER, role: p.role, opp: this.other(p.ws).name, seed: this.st.seed, di, setup: SETUP_MS, dur: DUR_MS, maxLoot: MAX_LOOT, now });
     this.ctx.storage.setAlarm(this.st.play);
   }
@@ -127,7 +127,8 @@ export class Room {
   nearThief(st) {                       // was the searchlight or a camera really near the thief?
     const t = st.pos; if (!t) return false;
     if (st.spot && st.spot.on && Math.hypot(st.spot.x - t.x, st.spot.y - (t.y - 14)) < 90) return true;
-    for (const c of st.cams) { const px = c[0] * 32 + 16, py = c[1] * 32 + 14; if (Math.hypot(px - t.x, py - t.y) < (CAMR[c[3]] || 200) + 40) return true; }
+    const now = Date.now();
+    for (let i = 0; i < st.cams.length; i++) { const c = st.cams[i]; if ((st.spray[i] || 0) > now) continue; const px = c[0] * 32 + 16, py = c[1] * 32 + 14; if (Math.hypot(px - t.x, py - t.y) < (CAMR[c[3]] || 200) + 40) return true; }
     return false;
   }
   onMsg(ws, data) {
@@ -138,6 +139,7 @@ export class Room {
       if (m.t === 'cams' && !st.played && Array.isArray(m.cams)) { st.cams = m.cams.slice(0, 4).map(c => [c[0] | 0, c[1] | 0, +c[2] || 0, ['bullet', 'dome', 'ptz'].includes(c[3]) ? c[3] : 'bullet']); return; }
       if (m.t === 'spot') { st.spot = { x: +m.x || 0, y: +m.y || 0, on: !!m.on }; if (op) this.send(op.ws, { t: 'spot', x: st.spot.x, y: st.spot.y, on: st.spot.on }); return; }
       if (m.t === 'flash' && op) return this.send(op.ws, { t: 'flash' });
+      if (m.t === 'act' && st.played && m.k === 'radar' && st.radar < 2) { st.radar++; if (op) this.send(op.ws, { t: 'act', k: 'radar' }); return; }
       if (m.t === 'caught' && st.played) { if (this.nearThief(st)) return this.finish('guard', 'caught'); st.bad++; return; }
     } else {
       if (m.t === 'pos') {
@@ -145,6 +147,15 @@ export class Room {
         if (st.pos && st.played) { const dt = Math.max(.05, (now - st.pos.t) / 1000), sp = Math.hypot(x - st.pos.x, y - st.pos.y) / dt; if (sp > MAX_SPEED * 1.6 && dt < 2) { st.bad++; if (st.bad > 6) return this.finish('guard', 'cheat'); } }
         st.pos = { x: Math.max(0, Math.min(mp.w, x)), y: Math.max(0, Math.min(mp.h, y)), t: now };
         if (op) this.send(op.ws, { t: 'pos', x: st.pos.x, y: st.pos.y, d: m.d, m: m.m, s: m.s });
+        return;
+      }
+      if (m.t === 'act' && st.played) {                         // thief tricks: checked, then relayed to the guard
+        const k = m.k, t = st.pos, num = v => Math.round(+v || 0);
+        if (k === 'hide') { if (op) this.send(op.ws, { t: 'act', k, on: m.on ? 1 : 0 }); return; }
+        if (k === 'sprint') { if (op) this.send(op.ws, { t: 'act', k }); return; }
+        if (k === 'noise') { if (t && Math.hypot(num(m.x) - t.x, num(m.y) - t.y) < 7 * 32 + 40 && op) this.send(op.ws, { t: 'act', k, x: num(m.x), y: num(m.y) }); return; }
+        if (k === 'decoy') { if (st.decoys < 2 && t) { st.decoys++; if (op) this.send(op.ws, { t: 'act', k, x: t.x, y: t.y, s: num(m.s) }); } return; }
+        if (k === 'spray') { const i = m.i | 0, c = st.cams[i]; if (c && t && Math.hypot(c[0] * 32 + 16 - t.x, c[1] * 32 + 14 - (t.y - 14)) < 2.6 * 32 + 24) { st.spray[i] = Date.now() + 15000; if (op) this.send(op.ws, { t: 'act', k, i }); } return; }
         return;
       }
       if (m.t === 'loot' && st.played && st.loot < MAX_LOOT) {
