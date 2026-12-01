@@ -5,7 +5,7 @@
    The server relays positions, owns the clock and the result. Each side reports its own moves (the guard "caught",
    the thief "loot"/"escape") and the server checks them: thief speed, escape only at the map edge, time between
    lootings, and a catch only when the searchlight or a camera was really near the thief. */
-const VER = 6, SETUP_MS = 30000, DUR_MS = 180000, MAX_LOOT = 3;
+const VER = 7, SETUP_MS = 30000, DUR_MS = 180000, MAX_LOOT = 3;
 const MAPS = [{ w: 768, h: 1120 }, { w: 768, h: 1120 }];          // village, market (world px)
 const CAMR = { bullet: 6.5 * 32, dome: 3 * 32, ptz: 7 * 32 };
 const MAX_SPEED = 120, EDGE = 48, LOOT_GAP = 2500;
@@ -24,6 +24,11 @@ export default {
       return env.STREET.get(env.STREET.idFromName('global')).fetch(req);
     }
     if (url.pathname === '/town') { const r = await env.RANK.get(env.RANK.idFromName('global')).fetch('https://rank/town?di=' + (url.searchParams.get('di') | 0)); return new Response(await r.text(), { headers: { 'content-type': 'application/json', 'access-control-allow-origin': '*' } }); }
+    if (url.pathname === '/stats' || url.pathname === '/ghosts' || url.pathname === '/ghost') {
+      if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      const r = await env.RANK.get(env.RANK.idFromName('global')).fetch('https://rank' + url.pathname + url.search, req.method === 'POST' ? { method: 'POST', body: await req.text() } : undefined);
+      return new Response(await r.text(), { headers: Object.assign({ 'content-type': 'application/json' }, CORS) });
+    }
     if (req.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 });
     if (url.pathname === '/lobby') return env.LOBBY.get(env.LOBBY.idFromName('lobby')).fetch(req);
     if (url.pathname === '/rank') return env.RANK.get(env.RANK.idFromName('global')).fetch(req);
@@ -33,41 +38,58 @@ export default {
   }
 };
 
-/* quick match: keeps at most one waiting player; the next one is paired with them */
+/* quick match: players wait in a queue and are paired by Elo; the allowed gap grows the longer they wait
+   (±150, +100 every 5 s). The client falls back to a bot after 25 s. */
 export class Lobby {
-  constructor(ctx, env) { this.ctx = ctx; this.env = env; this.wait = null; }
+  constructor(ctx, env) { this.ctx = ctx; this.env = env; this.q = []; }
+  async elo(id) { try { if (!id) return 1000; const r = await this.env.RANK.get(this.env.RANK.idFromName('global')).fetch('https://rank/elo?id=' + encodeURIComponent(id)); const j = await r.json(); return j.elo || 1000; } catch (e) { return 1000; } }
+  match() {
+    const now = Date.now(); this.q = this.q.filter(p => p.ws.readyState === 1);
+    for (let i = 0; i < this.q.length; i++) for (let j = i + 1; j < this.q.length; j++) {
+      const a = this.q[i], b = this.q[j]; if (a.id && a.id === b.id) continue;
+      const win = w => 150 + 100 * Math.floor((now - w.t) / 5000);
+      if (Math.abs(a.elo - b.elo) <= Math.max(win(a), win(b))) {
+        this.q = this.q.filter(p => p !== a && p !== b); const room = code();
+        for (const [x, y] of [[a, b], [b, a]]) { try { x.ws.send(json({ t: 'match', room, opp: y.name, oe: Math.round(y.elo) })); x.ws.close(1000, 'matched'); } catch (e) {} }
+        return this.match();
+      }
+    }
+    if (this.q.length > 1) this.ctx.storage.setAlarm(Date.now() + 2000);
+  }
+  async alarm() { this.match(); }
   async fetch(req) {
     const pair = new WebSocketPair(), [client, server] = Object.values(pair);
     server.accept();
     const q = new URL(req.url).searchParams, name = clean(q.get('n') || 'Hráč', 16), id = clean(q.get('id'), 24);
-    const me = { ws: server, name, id };
-    if (this.wait && this.wait.ws.readyState === 1 && !(id && this.wait.id === id)) {
-      const other = this.wait; this.wait = null; const room = code();
-      try { other.ws.send(json({ t: 'match', room, opp: name })); other.ws.close(1000, 'matched'); } catch (e) {}
-      try { server.send(json({ t: 'match', room, opp: other.name })); server.close(1000, 'matched'); } catch (e) {}
-    } else {
-      this.wait = me; server.send(json({ t: 'wait' }));
-      server.addEventListener('close', () => { if (this.wait === me) this.wait = null; });
-      server.addEventListener('error', () => { if (this.wait === me) this.wait = null; });
-    }
+    const me = { ws: server, name, id, t: Date.now(), elo: await this.elo(id) };
+    this.q = this.q.filter(p => !(id && p.id === id)); this.q.push(me);
+    server.send(json({ t: 'wait', n: this.q.length }));
+    const off = () => { this.q = this.q.filter(p => p !== me); };
+    server.addEventListener('close', off); server.addEventListener('error', off);
+    this.match();
     return new Response(null, { status: 101, webSocket: client });
   }
 }
 
-/* global Elo ladder */
 export class Rank {
   constructor(ctx, env) {
     this.ctx = ctx; this.env = env; this.sql = ctx.storage.sql;
     this.sql.exec('CREATE TABLE IF NOT EXISTS p (id TEXT PRIMARY KEY, name TEXT, elo REAL, w INTEGER, l INTEGER, upd INTEGER)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS td (wk INTEGER, di INTEGER, door INTEGER, n INTEGER, PRIMARY KEY (wk, di, door))');
+    try { this.sql.exec('ALTER TABLE p ADD COLUMN season INTEGER DEFAULT 0'); } catch (e) {}
+    this.sql.exec('CREATE TABLE IF NOT EXISTS st (ts INTEGER, th TEXT, gd TEXT, esc INTEGER, bank INTEGER, time INTEGER)');
+    this.sql.exec('CREATE TABLE IF NOT EXISTS gh (ts INTEGER, di INTEGER, name TEXT, path TEXT)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS tg (wk INTEGER, di INTEGER, id TEXT, name TEXT, n INTEGER, PRIMARY KEY (wk, di, id))');
   }
+  season() { const d = new Date(); return d.getUTCFullYear() * 12 + d.getUTCMonth(); }     // a season = a calendar month
   get(id, name) {
-    const r = [...this.sql.exec('SELECT id,name,elo,w,l FROM p WHERE id=?', id)][0];
-    if (r) return r;
-    this.sql.exec('INSERT INTO p (id,name,elo,w,l,upd) VALUES (?,?,?,?,?,?)', id, name, 1000, 0, 0, Date.now());
+    const ss = this.season();
+    const r = [...this.sql.exec('SELECT id,name,elo,w,l,season FROM p WHERE id=?', id)][0];
+    if (r) { if ((r.season || 0) !== ss) { const e = 1000 + (r.elo - 1000) * .5; this.sql.exec('UPDATE p SET elo=?, w=0, l=0, season=? WHERE id=?', e, ss, id); return { id, name: r.name, elo: e, w: 0, l: 0 }; } return r; }
+    this.sql.exec('INSERT INTO p (id,name,elo,w,l,upd,season) VALUES (?,?,?,?,?,?,?)', id, name, 1000, 0, 0, Date.now(), ss);
     return { id, name, elo: 1000, w: 0, l: 0 };
   }
+  k(P) { return (P.w + P.l) < 10 ? 48 : P.elo > 1600 ? 16 : 24; }
   async fetch(req) {
     const url = new URL(req.url), wk = Math.floor((Date.now() / 86400000 + 3) / 7);   // weeks start on Monday
     if (url.pathname === '/town' && req.method === 'POST') {          // from a Room after each round: {di, doors:[...], guard:{id,name}|null}
@@ -76,6 +98,22 @@ export class Rank {
       if (b.guard && b.guard.id) this.sql.exec('INSERT INTO tg (wk,di,id,name,n) VALUES (?,?,?,?,1) ON CONFLICT(wk,di,id) DO UPDATE SET n=n+1, name=excluded.name', wk, di, b.guard.id, b.guard.name || '');
       return Response.json({});
     }
+    if (url.pathname === '/elo') { const id = clean(url.searchParams.get('id'), 24); const r = id ? [...this.sql.exec('SELECT elo FROM p WHERE id=?', id)][0] : null; return Response.json({ elo: r ? r.elo : 1000 }); }
+    if (url.pathname === '/stat' && req.method === 'POST') { const b = await req.json(); this.sql.exec('INSERT INTO st (ts,th,gd,esc,bank,time) VALUES (?,?,?,?,?,?)', Date.now(), clean(b.th, 12), clean(b.gd, 12), b.esc ? 1 : 0, b.bank | 0, b.time | 0); return Response.json({}); }
+    if (url.pathname === '/stats') {
+      const th = [...this.sql.exec('SELECT th AS c, COUNT(*) AS n, AVG(esc) AS esc, AVG(bank) AS bank FROM st GROUP BY th')], gd = [...this.sql.exec('SELECT gd AS c, COUNT(*) AS n, 1-AVG(esc) AS hold FROM st GROUP BY gd')];
+      return Response.json({ thief: th, guard: gd });
+    }
+    if (url.pathname === '/ghost' && req.method === 'POST') { const b = await req.json(); const path = String(b.path || '').slice(0, 4000); if (/^[0-9a-z,;]+$/.test(path)) { this.sql.exec('INSERT INTO gh (ts,di,name,path) VALUES (?,?,?,?)', Date.now(), b.di | 0, clean(b.name, 16), path); this.sql.exec('DELETE FROM gh WHERE ts < ?', Date.now() - 30 * 86400000); } return Response.json({}); }
+    if (url.pathname === '/ghosts') { const di = url.searchParams.get('di') | 0; return Response.json([...this.sql.exec('SELECT name,path FROM gh WHERE di=? ORDER BY RANDOM() LIMIT 3', di)]); }
+    if (url.pathname === '/elo') { const id = clean(url.searchParams.get('id'), 24); const r = id ? [...this.sql.exec('SELECT elo FROM p WHERE id=?', id)][0] : null; return Response.json({ elo: r ? r.elo : 1000 }); }
+    if (url.pathname === '/stat' && req.method === 'POST') { const b = await req.json(); this.sql.exec('INSERT INTO st (ts,th,gd,esc,bank,time) VALUES (?,?,?,?,?,?)', Date.now(), clean(b.th, 12), clean(b.gd, 12), b.esc ? 1 : 0, b.bank | 0, b.time | 0); return Response.json({}); }
+    if (url.pathname === '/stats') {
+      const th = [...this.sql.exec('SELECT th AS c, COUNT(*) AS n, AVG(esc) AS esc, AVG(bank) AS bank FROM st GROUP BY th')], gd = [...this.sql.exec('SELECT gd AS c, COUNT(*) AS n, 1-AVG(esc) AS hold FROM st GROUP BY gd')];
+      return Response.json({ thief: th, guard: gd });
+    }
+    if (url.pathname === '/ghost' && req.method === 'POST') { const b = await req.json(); const path = String(b.path || '').slice(0, 4000); if (/^[0-9a-z,;]+$/.test(path)) { this.sql.exec('INSERT INTO gh (ts,di,name,path) VALUES (?,?,?,?)', Date.now(), b.di | 0, clean(b.name, 16), path); this.sql.exec('DELETE FROM gh WHERE ts < ?', Date.now() - 30 * 86400000); } return Response.json({}); }
+    if (url.pathname === '/ghosts') { const di = url.searchParams.get('di') | 0; return Response.json([...this.sql.exec('SELECT name,path FROM gh WHERE di=? ORDER BY RANDOM() LIMIT 3', di)]); }
     if (url.pathname === '/town') {
       const di = url.searchParams.get('di') | 0, doors = {};let robbed = 0;
       for (const r of this.sql.exec('SELECT door,n FROM td WHERE wk=? AND di=?', wk, di)) { doors[r.door] = r.n; robbed += r.n; }
@@ -85,17 +123,17 @@ export class Rank {
     if (url.pathname === '/result' && req.method === 'POST') {     // from a Room: {win:{id,name}, lose:{id,name}}
       const b = await req.json(); if (!b.win || !b.lose || !b.win.id || !b.lose.id || b.win.id === b.lose.id) return Response.json({});
       const W = this.get(b.win.id, b.win.name), L = this.get(b.lose.id, b.lose.name);
-      const ew = 1 / (1 + Math.pow(10, (L.elo - W.elo) / 400)), K = 24, d = Math.max(1, Math.round(K * (1 - ew)));
-      this.sql.exec('UPDATE p SET elo=elo+?, w=w+1, name=?, upd=? WHERE id=?', d, b.win.name, Date.now(), b.win.id);
-      this.sql.exec('UPDATE p SET elo=MAX(0,elo-?), l=l+1, name=?, upd=? WHERE id=?', d, b.lose.name, Date.now(), b.lose.id);
-      return Response.json({ d, win: Math.round(W.elo + d), lose: Math.round(Math.max(0, L.elo - d)) });
+      const ew = 1 / (1 + Math.pow(10, (L.elo - W.elo) / 400)), dw = Math.max(1, Math.round(this.k(W) * (1 - ew))), dl = Math.max(1, Math.round(this.k(L) * (1 - ew)));
+      this.sql.exec('UPDATE p SET elo=elo+?, w=w+1, name=?, upd=? WHERE id=?', dw, b.win.name, Date.now(), b.win.id);
+      this.sql.exec('UPDATE p SET elo=MAX(0,elo-?), l=l+1, name=?, upd=? WHERE id=?', dl, b.lose.name, Date.now(), b.lose.id);
+      return Response.json({ d: dw, dl, win: Math.round(W.elo + dw), lose: Math.round(Math.max(0, L.elo - dl)) });
     }
     const pair = new WebSocketPair(), [client, server] = Object.values(pair);
     server.accept();
     const id = clean(url.searchParams.get('id'), 24);
-    const top = [...this.sql.exec('SELECT name,elo,w,l FROM p WHERE w+l>0 ORDER BY elo DESC LIMIT 20')].map(r => ({ n: r.name, e: Math.round(r.elo), w: r.w, l: r.l }));
+    const top = [...this.sql.exec('SELECT name,elo,w,l FROM p WHERE w+l>0 AND season=? ORDER BY elo DESC LIMIT 20', this.season())].map(r => ({ n: r.name, e: Math.round(r.elo), w: r.w, l: r.l }));
     let me = null;
-    if (id) { const r = [...this.sql.exec('SELECT elo,w,l FROM p WHERE id=?', id)][0]; if (r) { const pos = [...this.sql.exec('SELECT COUNT(*) AS c FROM p WHERE elo>? AND w+l>0', r.elo)][0].c + 1; me = { e: Math.round(r.elo), w: r.w, l: r.l, pos }; } }
+    if (id) { const r = [...this.sql.exec('SELECT elo,w,l FROM p WHERE id=?', id)][0]; if (r) { const pos = [...this.sql.exec('SELECT COUNT(*) AS c FROM p WHERE elo>? AND w+l>0 AND season=?', r.elo, this.season())][0].c + 1; me = { e: Math.round(r.elo), w: r.w, l: r.l, pos }; } }
     server.send(json({ t: 'rank', top, me })); server.close(1000, 'done');
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -113,12 +151,24 @@ export class Room {
   async fetch(req) {
     const pair = new WebSocketPair(), [client, server] = Object.values(pair);
     server.accept();
+    { const q0 = new URL(req.url).searchParams, id0 = clean(q0.get('id'), 24), back = this.m && !this.m.over && id0 && this.p.find(p => p.dc && p.id === id0);
+      if (back) {                                            // the same player is back within 20 s: rebind and resync
+        { const gap = Date.now() - back.dc; const st0 = this.st; if (st0 && !st0.over) { if (st0.played) st0.end += gap; else { st0.play += gap; st0.end += gap; } this.ctx.storage.setAlarm(st0.played ? st0.end : st0.play); } }
+        back.ws = server; back.dc = 0;
+        server.addEventListener('message', ev => this.onMsg(server, ev.data));
+        server.addEventListener('close', () => { try { server.close(1000, 'bye'); } catch (e) {} this.onLeave(server); });
+        server.addEventListener('error', () => this.onLeave(server));
+        const st = this.st, now = Date.now(), o = this.p.find(p => p !== back);
+        this.send(server, { t: 'resume', round: this.m.round, role: back.role, phase: st.over ? 'rend' : st.played ? 'play' : 'setup', setupLeft: st.play - now, left: st.end - now, cams: st.cams, bars: st.bars, chars: st.chars, bag: st.bag, doors: [...st.doors], pos: st.pos });
+        if (o) this.send(o.ws, { t: 'oppback' });
+        return new Response(null, { status: 101, webSocket: client });
+      } }
     if (this.p.length >= 2 || (this.m && this.m.over)) { this.send(server, { t: 'full' }); server.close(1000, 'full'); return new Response(null, { status: 101, webSocket: client }); }
     const q = new URL(req.url).searchParams;
     const pl = { ws: server, name: clean(q.get('n') || 'Hráč', 16), id: clean(q.get('id'), 24), role: null, score: null };
     this.p.push(pl);
     server.addEventListener('message', ev => this.onMsg(server, ev.data));
-    server.addEventListener('close', () => this.onLeave(server));
+    server.addEventListener('close', () => { try { server.close(1000, 'bye'); } catch (e) {} this.onLeave(server); });
     server.addEventListener('error', () => this.onLeave(server));
     if (this.p.length === 2) { this.m = { round: 0, g: Math.random() < .5 ? 0 : 1, seed: Math.floor(Math.random() * 1e9), di: Math.floor(Math.random() * MAPS.length), over: false }; this.startRound(); }
     else this.send(server, { t: 'wait' });
@@ -135,10 +185,11 @@ export class Room {
   async alarm() {
     const st = this.st; if (!st || !this.m || this.m.over) return;
     const now = Date.now();
+    if (this.p.some(p => p.dc)) { this.ctx.storage.setAlarm(now + 1000); return; }
     if (st.next && now >= st.next - 50) { st.next = 0; return this.startRound(); }
     if (st.over) return;
     if (!st.played && now >= st.play - 50) {
-      st.played = true;st.bars = st.bars.slice(0, st.chars.guard === 'patrol' ? 2 : 1);
+      st.played = true;st.bars = st.bars.slice(0, 1);
       for (const p of this.p) this.send(p.ws, { t: 'play', cams: st.cams, bars: st.bars, chars: st.chars });
       this.ctx.storage.setAlarm(st.end);
       return;
@@ -158,6 +209,8 @@ export class Room {
     if (m.t === 'layout' && !st.played && Array.isArray(m.houses) && Array.isArray(m.exits)) {   // both clients derive the same layout from the seed
       st.lay[me.role] = { h: m.h | 0, houses: m.houses.slice(0, 10).map(a => [a[0] | 0, a[1] | 0, a[2] | 0, [50, 100, 250].includes(a[3] | 0) ? a[3] | 0 : 50]), exits: m.exits.slice(0, 6).map(e => (Array.isArray(e) ? e : []).slice(0, 24).map(q => [q[0] | 0, q[1] | 0])) };
       const g = st.lay.guard, t = st.lay.thief;
+      if (m.walk && typeof m.walk === 'string' && m.walk.length <= 4000 && /^[01]+$/.test(m.walk)) st.lay[me.role].walk = m.walk, st.lay[me.role].cols = m.cols | 0;
+      if (Array.isArray(m.holes)) st.lay[me.role].holes = m.holes.slice(0, 4).map(q => [q[0] | 0, q[1] | 0]);
       if (g && t) { if (g.h === t.h) st.layout = g; else this.m.unranked = true; }
       return;
     }
@@ -177,6 +230,8 @@ export class Room {
       if (m.t === 'pos') {
         const now = Date.now(), x = +m.x || 0, y = +m.y || 0, mp = MAPS[this.m.di];
         if (st.pos && st.played) { const dt = Math.max(.05, (now - st.pos.t) / 1000), sp = Math.hypot(x - st.pos.x, y - st.pos.y) / dt; if (sp > MAX_SPEED * 1.9 && dt < 2) { st.bad++; if (st.bad > 8) return this.endRound(false, 'cheat'); } }
+        if (st.played && st.layout && st.layout.walk && st.layout.cols) { const L = st.layout, c = L.cols, tx = Math.floor(x / 32), ty = Math.floor((y - 8) / 32), ok = (a, b) => a >= 0 && b >= 0 && a < c && L.walk[b * c + a] === '1';
+          if (!ok(tx, ty) && !ok(tx + 1, ty) && !ok(tx - 1, ty) && !ok(tx, ty + 1) && !ok(tx, ty - 1)) { st.bad++; if (st.bad > 8) return this.endRound(false, 'cheat'); return; } }
         st.pos = { x: Math.max(0, Math.min(mp.w, x)), y: Math.max(0, Math.min(mp.h, y)), t: now };
         if (op) this.send(op.ws, { t: 'pos', x: st.pos.x, y: st.pos.y, d: m.d, m: m.m, s: m.s, h: m.h ? 1 : 0 });
         return;
@@ -199,10 +254,11 @@ export class Room {
         const o = { t: 'loot', n: st.doors.size, door: d, v, bag: st.bag };
         if (op) this.send(op.ws, o); this.send(ws, o); return;
       }
-      if (m.t === 'escape' && st.played && st.bag > 0) {
+      if (m.t === 'escape' && st.played && st.bag >= 100) {
         const t = st.pos, mp = MAPS[this.m.di];if (!t) return;
         if (st.layout) { const tx = Math.floor(t.x / 32), ty = Math.floor((t.y - 8) / 32);
-          const ok = st.layout.exits.some((e, i) => !st.bars.includes(i) && e.some(q => Math.abs(q[0] - tx) + Math.abs(q[1] - ty) <= 1));
+          const shop = st.layout.houses.some(h => h[3] === 100 && st.doors.has(h[0]));
+          const ok = st.layout.exits.some((e, i) => !st.bars.includes(i) && e.some(q => Math.abs(q[0] - tx) + Math.abs(q[1] - ty) <= 1)) || (shop && (st.layout.holes || []).some(q => Math.abs(q[0] - tx) + Math.abs(q[1] - ty) <= 1));
           if (ok) return this.endRound(true, 'escape'); st.bad++; return; }
         if (t.x < EDGE || t.y < EDGE + 24 || t.x > mp.w - EDGE || t.y > mp.h - EDGE) return this.endRound(true, 'escape');
         return;
@@ -214,6 +270,7 @@ export class Room {
     const th = this.thief(), time = Math.round((Math.min(Date.now(), st.end) - st.play) / 1000);
     if (th) th.score = { bank: escaped ? st.bag : 0, bag: st.bag, time, esc: escaped ? 1 : 0, why };
     try { const gd = this.p.find(p => p.role === 'guard'); this.env.RANK.get(this.env.RANK.idFromName('global')).fetch('https://rank/town', { method: 'POST', body: json({ di: this.m.di, doors: [...st.doors], guard: why === 'caught' && gd ? { id: gd.id, name: gd.name } : null }) }).catch(() => {}); } catch (e) {}
+    try { this.env.RANK.get(this.env.RANK.idFromName('global')).fetch('https://rank/stat', { method: 'POST', body: json({ th: st.chars.thief || '', gd: st.chars.guard || '', esc: escaped, bank: escaped ? st.bag : 0, time }) }).catch(() => {}); } catch (e) {}
     for (const p of this.p) this.send(p.ws, { t: 'rend', round: this.m.round, thief: th ? th.name : '', you: p === th, bank: escaped ? st.bag : 0, bag: st.bag, time, why });
     if (this.m.round < 2) { st.next = Date.now() + 7000; this.ctx.storage.setAlarm(st.next); }
     else this.finish();
@@ -237,12 +294,21 @@ export class Room {
     const [A, B] = this.p, c = this.better(A && A.score, B && B.score);
     const W = c > 0 ? A : c < 0 ? B : null, L = W ? (W === A ? B : A) : null;
     const r = W && !this.m.unranked ? await this.rank(W, L) : null;
-    for (const p of this.p) { const o = this.other(p.ws); this.send(p.ws, { t: 'end', why: 'match', draw: !W, you: p === W, mine: p.score, theirs: o ? o.score : null, opp: o ? o.name : '', unranked: this.m.unranked ? 1 : 0, elo: r ? (p === W ? r.win : r.lose) : null, d: r ? (p === W ? r.d : -r.d) : null }); }
+    for (const p of this.p) { const o = this.other(p.ws); this.send(p.ws, { t: 'end', why: 'match', draw: !W, you: p === W, mine: p.score, theirs: o ? o.score : null, opp: o ? o.name : '', unranked: this.m.unranked ? 1 : 0, elo: r ? (p === W ? r.win : r.lose) : null, d: r ? (p === W ? r.d : -(r.dl || r.d)) : null }); }
     for (const p of this.p) try { p.ws.close(1000, 'over'); } catch (e) {}
   }
   async onLeave(ws) {
-    const me = this.me(ws); this.p = this.p.filter(x => x.ws !== ws);
+    const me = this.me(ws); if (!me) return;
+    if (this.m && !this.m.over && me.id) {                  // a dropped connection gets 20 s to come back
+      me.ws = null; me.dc = Date.now(); const o = this.p.find(p => p !== me); if (o) this.send(o.ws, { t: 'oppdc' });
+      setTimeout(() => { if (me.dc && this.m && !this.m.over) this.forfeit(me); }, 20000); return;
+    }
+    this.p = this.p.filter(x => x !== me);
     if (!this.m || this.m.over) return;
+    return this.forfeit(me);
+  }
+  async forfeit(me) {
+    this.p = this.p.filter(x => x !== me);
     const op = this.p[0]; this.m.over = true; this.ctx.storage.deleteAlarm();
     const r = op ? await this.rank(op, me) : null;          // leaving a match counts as a loss
     if (op) { this.send(op.ws, { t: 'end', why: 'left', you: true, elo: r ? r.win : null, d: r ? r.d : null }); try { op.ws.close(1000, 'over'); } catch (e) {} }
