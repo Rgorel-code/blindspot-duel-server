@@ -5,7 +5,7 @@
    The server relays positions, owns the clock and the result. Each side reports its own moves (the guard "caught",
    the thief "loot"/"escape") and the server checks them: thief speed, escape only at the map edge, time between
    lootings, and a catch only when the searchlight or a camera was really near the thief. */
-const VER = 8, SETUP_MS = 30000, DUR_MS = 180000, MAX_LOOT = 3;
+const VER = 9, SETUP_MS = 45000, DUR_MS = 180000, MAX_LOOT = 3;
 const MAPS = [{ w: 768, h: 1120 }, { w: 768, h: 1120 }];          // village, market (world px)
 const CAMR = { bullet: 6.5 * 32, dome: 3 * 32, ptz: 7 * 32 };
 const MAX_SPEED = 120, EDGE = 48, LOOT_GAP = 2500;
@@ -225,6 +225,12 @@ export class Room {
     let m; try { m = JSON.parse(data); } catch (e) { return; }
     const me = this.me(ws), op = this.other(ws), st = this.st; if (!me || !st || st.over || !this.m || this.m.over) return;
     if (m.t === 'ping') return this.send(ws, { t: 'pong', c: m.c, now: Date.now() });
+    if (m.t === 'ready' && !st.played) {                       // both ready: the night starts in 1.5 s
+      st.ready = st.ready || {}; st.ready[me.role] = 1;
+      if (st.ready.guard && st.ready.thief) { const now = Date.now(); if (st.play - now > 1500) { st.play = now + 1500; st.end = st.play + DUR_MS; this.ctx.storage.setAlarm(st.play); } for (const p of this.p) this.send(p.ws, { t: 'go', setupLeft: st.play - now }); this.spec({ t: 'go', setupLeft: st.play - now }); }
+      else if (op) this.send(op.ws, { t: 'oppready' });
+      return;
+    }
     if (m.t === 'pick' && !st.played) { const c = clean(m.c, 12); st.chars[me.role] = c; st.skins = st.skins || {}; if (m.s) st.skins[me.role] = clean(m.s, 10); return; }
     if (m.t === 'layout' && !st.played && Array.isArray(m.houses) && Array.isArray(m.exits)) {   // both clients derive the same layout from the seed
       st.lay[me.role] = { h: m.h | 0, houses: m.houses.slice(0, 10).map(a => [a[0] | 0, a[1] | 0, a[2] | 0, [50, 100, 250].includes(a[3] | 0) ? a[3] | 0 : 50]), exits: m.exits.slice(0, 6).map(e => (Array.isArray(e) ? e : []).slice(0, 24).map(q => [q[0] | 0, q[1] | 0])) };
@@ -263,7 +269,7 @@ export class Room {
         if (k === 'tap') { const i = m.i | 0, c = st.cams[i]; if (c && t && Math.hypot(c[0] * 32 + 16 - t.x, c[1] * 32 + 14 - (t.y - 14)) < 3.4 * 32 + 24 && op) this.send(op.ws, { t: 'act', k, i }); return; }
         if (k === 'hack') { const until = Date.now() + 6000; st.cams.forEach((c, i) => st.spray[i] = until); if (op) this.send(op.ws, { t: 'act', k }); return; }
         if (k === 'noise') { if (t && Math.hypot(num(m.x) - t.x, num(m.y) - t.y) < 7 * 32 + 40 && op) this.send(op.ws, { t: 'act', k, x: num(m.x), y: num(m.y) }); return; }
-        if (k === 'decoy') { if (st.decoys < 2 && t) { st.decoys++; if (op) this.send(op.ws, { t: 'act', k, x: t.x, y: t.y, s: num(m.s) }); } return; }
+        if (k === 'decoy') { if (st.decoys < 2 && t) { st.decoys++; const o = { t: 'act', k, x: t.x, y: t.y, s: num(m.s) }; if (m.tx != null && Math.hypot(num(m.tx) * 32 - t.x, num(m.ty) * 32 - t.y) < 13 * 32) { o.tx = num(m.tx); o.ty = num(m.ty); } if (op) this.send(op.ws, o); } return; }
         if (k === 'spray') { const i = m.i | 0, c = st.cams[i]; if (c && t && Math.hypot(c[0] * 32 + 16 - t.x, c[1] * 32 + 14 - (t.y - 14)) < 3.4 * 32 + 24) { st.spray[i] = Date.now() + 15000; if (op) this.send(op.ws, { t: 'act', k, i }); } return; }
         return;
       }
