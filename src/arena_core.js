@@ -17,6 +17,8 @@ class ArenaCore {
   }
   send(to, m) { this.out.push({ to, m }); }
   walk(px, py) { const L = this.L, tx = Math.floor(px / AR_T) - L.ox, ty = Math.floor((py - 8) / AR_T) - L.oy; return tx >= 0 && ty >= 0 && tx < L.w && ty < L.h && !!L.walk[ty * L.w + tx]; }
+  seg(x0, y0, x1, y1) { const n = Math.ceil(Math.hypot(x1 - x0, y1 - y0) / 8); for (let k = 1; k < n; k++) if (!this.walk(x0 + (x1 - x0) * k / n, y0 + (y1 - y0) * k / n)) return false; return true; }
+  line(x0, y0, x1, y1) { return this.seg(x0, y0, x1, y1) || (this.walk(x1, y0) && this.seg(x0, y0, x1, y0) && this.seg(x1, y0, x1, y1)) || (this.walk(x0, y1) && this.seg(x0, y0, x0, y1) && this.seg(x0, y1, x1, y1)); }   // no walking through a wall (sliding round a corner is fine)
   onBush(px, py) { const tx = Math.floor(px / AR_T), ty = Math.floor((py - 8) / AR_T); return this.L.bush.some(b => b[0] === tx && b[1] === ty); }
   last15() { return this.dur - this.t <= 15; }
   rad() { return AR_R * (this.focus ? .8 : 1) * (this.flashT > 0 ? 2 : 1); }   // the focused beam is narrower
@@ -27,8 +29,11 @@ class ArenaCore {
     if (this.over) return; const P = this.p;
     if (m.t === 'p') {                                   // position, ~10/s; speed and walls are checked here
       const x = +m.x, y = +m.y; if (!isFinite(x) || !isFinite(y)) return;
-      const dt = Math.max(.05, this.t - P.last), cap = AR_SPRINT * 1.25 * dt + 10, d = Math.hypot(x - P.x, y - P.y);
-      if (d > cap || !this.walk(x, y)) { this.send('t', { t: 'fix', x: P.x, y: P.y }); return; }
+      // a movement budget that refills at a little over sprint speed: many small messages cannot add up to a teleport
+      this.bud = Math.min(48, (this.bud == null ? 48 : this.bud) + AR_SPRINT * 1.25 * (this.t - (this.budT || 0))); this.budT = this.t;
+      const dt = Math.max(.05, this.t - P.last), d = Math.hypot(x - P.x, y - P.y);
+      if (d > this.bud || !this.walk(x, y) || !this.line(P.x, P.y, x, y)) { this.send('t', { t: 'fix', x: P.x, y: P.y }); return; }
+      this.bud -= d;
       { const ex = d - AR_RUN * 1.05 * dt; if (ex > 0) { this.stam -= ex / (AR_SPRINT - AR_RUN); if (this.stam < -.6) { this.stam = -.6; this.send('t', { t: 'fix', x: P.x, y: P.y }); return; } } }   // sprint costs stamina by the extra distance (robust to network jitter)
       P.x = x; P.y = y; P.last = this.t; P.h = m.h && this.onBush(x, y) ? 1 : 0;
       if (this.steal) { const s = this.L.safes[this.steal.i]; if (Math.hypot(s[0] - x, s[1] - y) > 22) { this.keep(); this.send('t', { t: 'sx' }); } }
@@ -42,7 +47,7 @@ class ArenaCore {
   }
   guard(m) {
     if (this.over) return;
-    if (m.t === 'l') { const x = +m.x, y = +m.y; if (isFinite(x) && isFinite(y)) { this.light.tx = x; this.light.ty = y; } this.focus = !!m.f; return; }
+    if (m.t === 'l') { const x = +m.x, y = +m.y; if (isFinite(x) && isFinite(y)) { const L = this.L; this.light.tx = Math.max(L.ox * AR_T - 16, Math.min((L.ox + L.w) * AR_T + 16, x)); this.light.ty = Math.max(L.oy * AR_T - 16, Math.min((L.oy + L.h) * AR_T + 16, y)); } this.focus = !!m.f; return; }
     if (m.t === 'ab') this.ability('g', m);
   }
   ability(side, m) {
@@ -97,4 +102,4 @@ class ArenaCore {
   }
 }
 
-export { ArenaCore };
+export { ArenaCore, AR_STEAL, AR_CATCH };

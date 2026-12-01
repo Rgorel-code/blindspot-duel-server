@@ -28,6 +28,7 @@ export default {
       return env.STREET.get(env.STREET.idFromName('global')).fetch(req);
     }
     if (url.pathname === '/town') { const r = await env.RANK.get(env.RANK.idFromName('global')).fetch('https://rank/town?di=' + (url.searchParams.get('di') | 0)); return new Response(await r.text(), { headers: { 'content-type': 'application/json', 'access-control-allow-origin': '*' } }); }
+    if (url.pathname === '/alive') { const r = await env.LOBBY.get(env.LOBBY.idFromName('lobby')).fetch('https://lobby/alive'); return new Response(await r.text(), { headers: Object.assign({ 'content-type': 'application/json' }, CORS) }); }
     if (url.pathname === '/live') { const r = await env.LOBBY.get(env.LOBBY.idFromName('lobby')).fetch('https://lobby/live'); return new Response(await r.text(), { headers: Object.assign({ 'content-type': 'application/json' }, CORS) }); }
     if (['/stats', '/ghosts', '/ghost', '/factions', '/tree', '/report', '/dghost', '/async', '/elo', '/err', '/errs'].includes(url.pathname)) {
       if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
@@ -70,6 +71,9 @@ export class Lobby {
     const u = new URL(req.url);
     if (u.pathname === '/live') { this.live = (this.live || []).filter(r => Date.now() - r.t < 9 * 60000); return Response.json(this.live.slice(-10)); }
     if (u.pathname === '/live/add') { this.live = (this.live || []).filter(r => r.code !== u.searchParams.get('code')); this.live.push({ code: clean(u.searchParams.get('code'), 8), a: clean(u.searchParams.get('a'), 16), b: clean(u.searchParams.get('b'), 16), t: Date.now() }); return Response.json({}); }
+    if (u.pathname === '/alive') { this.alive = (this.alive || []).filter(r => Date.now() - r.t < 6 * 60000); return Response.json(this.alive.slice(-10)); }
+    if (u.pathname === '/alive/add') { this.alive = (this.alive || []).filter(r => r.code !== u.searchParams.get('code')); this.alive.push({ code: clean(u.searchParams.get('code'), 8), a: clean(u.searchParams.get('a'), 16), b: clean(u.searchParams.get('b'), 16), map: +u.searchParams.get('map') || 0, t: Date.now() }); return Response.json({}); }
+    if (u.pathname === '/alive/del') { this.alive = (this.alive || []).filter(r => r.code !== u.searchParams.get('code')); return Response.json({}); }
     if (u.pathname === '/live/del') { this.live = (this.live || []).filter(r => r.code !== u.searchParams.get('code')); return Response.json({}); }
     const pair = new WebSocketPair(), [client, server] = Object.values(pair);
     server.accept();
@@ -206,6 +210,13 @@ export class Room {
   async fetch(req) {
     const pair = new WebSocketPair(), [client, server] = Object.values(pair);
     server.accept();
+    if (new URL(req.url).pathname.startsWith('/arena/')) {
+      if (!this.ar) this.ar = new ArenaRoom(this, (new URL(req.url).pathname.match(/\/arena\/([A-Z0-9]{4,8})/) || [])[1]);
+      const qa = new URL(req.url).searchParams; let id = '';
+      if (qa.get('spec') !== '1') { const au = await authId(this.env, clean(qa.get('id'), 24), qa.get('sig')); id = au.id; if (au.sig) this.send(server, { t: 'sig', sig: au.sig }); }
+      this.ar.join(server, qa, id, cleanName(qa.get('n') || 'Hráč', 16));
+      return new Response(null, { status: 101, webSocket: client });
+    }
     { const mm = new URL(req.url).pathname.match(/\/room\/([A-Z0-9]{4,8})/); if (mm) this.code = mm[1]; }
     if (new URL(req.url).searchParams.get('spec') === '1') {         // a spectator: gets everything, sends nothing
       if (!this.m || this.m.over || this.sp.length >= 20) { this.send(server, { t: 'full' }); server.close(1000, 'full'); return new Response(null, { status: 101, webSocket: client }); }
@@ -213,13 +224,6 @@ export class Room {
       this.send(server, { t: 'spec', round: this.m.round, seed: this.m.seed, di: this.m.di, thief: th ? th.name : '', guard: gd ? gd.name : '', phase: st.over ? 'rend' : st.played ? 'play' : 'setup', setupLeft: st.play - now, left: st.end - now, cams: st.cams, bars: st.bars, chars: st.chars, bag: st.bag, doors: [...st.doors], pos: st.pos });
       server.addEventListener('message', ev => { try { const m = JSON.parse(ev.data); const st = this.st; if (m.t === 'vote' && st && st.played && !st.over && st.vote && ['car', 'bark', 'alarm'].includes(m.k) && !st.vote.who.has(server)) { st.vote.who.add(server); st.vote.n[m.k] = (st.vote.n[m.k] || 0) + 1; } } catch (e) {} });
       server.addEventListener('close', () => { this.sp = this.sp.filter(w => w !== server); });
-      return new Response(null, { status: 101, webSocket: client });
-    }
-    if (new URL(req.url).pathname.startsWith('/arena/')) {
-      if (!this.ar) this.ar = new ArenaRoom(this);
-      const qa = new URL(req.url).searchParams; let id = '';
-      if (qa.get('spec') !== '1') { const au = await authId(this.env, clean(qa.get('id'), 24), qa.get('sig')); id = au.id; if (au.sig) this.send(server, { t: 'sig', sig: au.sig }); }
-      this.ar.join(server, qa, id, cleanName(qa.get('n') || 'Hráč', 16), clean);
       return new Response(null, { status: 101, webSocket: client });
     }
     const q00 = new URL(req.url).searchParams, au = await authId(this.env, clean(q00.get('id'), 24), q00.get('sig'));   // once per connection: the first call may claim the id
