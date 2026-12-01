@@ -1,6 +1,6 @@
 import { ArenaCore, AR_STEAL, AR_CATCH } from './arena_core.js';
 /* ===== Duel 2.0 match room (runs inside a Room durable object named "A-<code>"; in the game for bot matches) =====
-   4 rounds × 60 s, roles alternate. Before the match each player sent his loadout (thief ability, guard ability, camera
+   2 rounds × 50 s (each player is thief once and guard once), roles alternate. Before the match each player sent his loadout (thief ability, guard ability, camera
    plan, map wishes). The map comes from the wishes both share; both clients build the arena from the map and send it with
    its hash — if the hashes differ the match is unranked. Every rule lives in ArenaCore (arena_core.js).
    A player who drops out has 20 s to come back (he gets the whole state again); "quit" gives the match up at once.
@@ -72,11 +72,11 @@ export class ArenaRoom {
   thiefIdx() { return (this.m.first + this.m.r - 1) % 2; }
   round() {
     const M = this.m; if (M.over) return; M.r++; const ti = this.thiefIdx(), gi = 1 - ti, T = this.p[ti], G = this.p[gi], entry = Math.floor(Math.random() * this.layout.ent.length);
-    this.core = new ArenaCore(this.layout, { tAb: T.tAb, gAb: G.gAb, gCam: G.gCam, entry, dur: 60 });
+    this.core = new ArenaCore(this.layout, { tAb: T.tAb, gAb: G.gAb, gCam: G.gCam, entry, dur: 50 });
     this.rd = { t: 'around', r: M.r, entry, gCam: G.gCam, tAb: T.tAb, gAb: G.gAb, sc: M.sc, thief: T.name, guard: G.name };
     this.p.forEach((p, i) => { if (!p.gone) this.send(p.ws, Object.assign({}, this.rd, { role: i === ti ? 'thief' : 'guard', you: i })); });
     this.spec(this.rd, true);
-    clearInterval(this.timer); this.wait = 3.2;
+    clearInterval(this.timer); this.wait = 2.2;
     this.timer = setInterval(() => {
       if (M.over) { clearInterval(this.timer); return; }
       if (this.wait > 0) { this.wait -= .1; if (this.wait <= 1e-6) { this.wait = 0; this.all({ t: 'ago' }); } return; }
@@ -84,7 +84,7 @@ export class ArenaRoom {
       this.spec({ t: 'tp', x: Math.round(C.p.x), y: Math.round(C.p.y), h: C.p.h, m: Math.round(C.meter / AR_CATCH * 100) });
       if (C.over) { clearInterval(this.timer); M.sc[ti] += C.tp; M.sc[gi] += C.gp; if (C.over === 'caught') { M.ct[gi]++; M.fast[gi] += C.t; } if (C.over === 'escape') M.esc[ti]++; M.loot[ti] += C.taken.length;
         this.all({ t: 'ascore', sc: M.sc, r: M.r });
-        if (M.r >= 4) setTimeout(() => this.finish(), 2500); else setTimeout(() => this.round(), 3500); }
+        if (M.r >= 2) setTimeout(() => this.finish(), 2000); else setTimeout(() => this.round(), 3000); }
     }, 100);
   }
   flush() {

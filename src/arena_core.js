@@ -4,8 +4,8 @@
    L = layout {ox,oy,w,h (tiles), walk:[bool per tile, row-major over the rect], bush:[[tx,ty]], safes:[[x,y,v]] (front of the
    door, px), ent:[[x,y]×3], ex:[[x,y]×2], cams:{safes:[[x,y]×3],entries:[..],exits:[..]}, camR}
    o = {tAb, gAb, gCam, entry, dur}                                                                                    */
-const AR_T = 32, AR_RUN = 96, AR_SPRINT = 144, AR_LIGHT = 128, AR_R = 64, AR_CATCH = 1.0, AR_STAM = 3;
-const AR_STEAL = { 1: 1.2, 2: 2, 3: 3 }, AR_CD = { decoy: 20, smoke: 18, silent: 30, radar: 15, flash: 12, dog: 18 };
+const AR_T = 32, AR_RUN = 96, AR_SPRINT = 144, AR_LIGHT = 120, AR_R = 60, AR_CATCH = 1.2, AR_STAM = 3, AR_SAFE = 4;   // AR_SAFE: seconds at the start of a round when nobody can be seen or caught
+const AR_STEAL = { 1: 1, 2: 1.6, 3: 2.4 }, AR_CD = { decoy: 20, smoke: 18, silent: 30, radar: 15, flash: 12, dog: 18 };
 class ArenaCore {
   constructor(L, o) {
     this.L = L; this.o = o; this.t = 0; this.dur = o.dur || 60; this.out = []; this.over = null;
@@ -47,7 +47,7 @@ class ArenaCore {
   }
   guard(m) {
     if (this.over) return;
-    if (m.t === 'l') { const x = +m.x, y = +m.y; if (isFinite(x) && isFinite(y)) { const L = this.L; this.light.tx = Math.max(L.ox * AR_T - 16, Math.min((L.ox + L.w) * AR_T + 16, x)); this.light.ty = Math.max(L.oy * AR_T - 16, Math.min((L.oy + L.h) * AR_T + 16, y)); } this.focus = !!m.f; return; }
+    if (m.t === 'l') { const x = +m.x, y = +m.y; if (isFinite(x) && isFinite(y)) { const L = this.L; this.light.tx = Math.max(L.ox * AR_T - 16, Math.min((L.ox + L.w) * AR_T + 16, x)); this.light.ty = Math.max(L.oy * AR_T - 16, Math.min((L.oy + L.h) * AR_T + 16, y)); } return; }
     if (m.t === 'ab') this.ability('g', m);
   }
   ability(side, m) {
@@ -68,10 +68,11 @@ class ArenaCore {
   tick(dt) {
     if (this.over) return; this.t += dt; const P = this.p, L = this.L;
     // the lamp slides towards where the guard points
-    const Lg = this.light, lx0 = Lg.x, ly0 = Lg.y; if (Lg.tx != null) { const dx = Lg.tx - Lg.x, dy = Lg.ty - Lg.y, d = Math.hypot(dx, dy), mx = AR_LIGHT * (this.focus ? .5 : 1) * dt; if (d > mx) { Lg.x += dx / d * mx; Lg.y += dy / d * mx; } else { Lg.x = Lg.tx; Lg.y = Lg.ty; } }
+    const Lg = this.light, lx0 = Lg.x, ly0 = Lg.y; if (Lg.tx != null) { const dx = Lg.tx - Lg.x, dy = Lg.ty - Lg.y, d = Math.hypot(dx, dy), mx = AR_LIGHT * dt; if (d > mx) { Lg.x += dx / d * mx; Lg.y += dy / d * mx; } else { Lg.x = Lg.tx; Lg.y = Lg.ty; } }
+    { const lag = Lg.tx == null ? 99 : Math.hypot(Lg.tx - Lg.x, Lg.ty - Lg.y); this.steady = lag < 14 ? (this.steady || 0) + dt : 0; this.focus = this.steady > .12; }   // a beam held still for a moment focuses by itself
     this.flashT = Math.max(0, this.flashT - dt); this.radarT = Math.max(0, this.radarT - dt); this.revealT = Math.max(0, this.revealT - dt);
     for (const c of this.cams) c.off = Math.max(0, c.off - dt);
-    if (this.t - P.last > .25) this.stam = Math.min(AR_STAM, this.stam + dt * .8); else this.stam = Math.min(AR_STAM, this.stam + dt * .35);
+    { const k = this.lit(P.x, P.y) ? .3 : 1; if (this.t - P.last > .25) this.stam = Math.min(AR_STAM, this.stam + dt * .8 * k); else this.stam = Math.min(AR_STAM, this.stam + dt * .35 * k); }   // slower breath while the light is on you
     // the break-in: a wave every second (2× in the last 15 s), loot when the time is up
     if (this.steal) { const s = L.safes[this.steal.i]; this.steal.el += dt; this.steal.w -= dt;
       if (this.steal.w <= 0 && !this.silent) { this.steal.w = 1; const j = () => (Math.random() - .5) * AR_T * 3, w = { x: s[0] + j(), y: s[1] - 14 + j(), r: this.last15() ? 6 * AR_T : 3 * AR_T }; this.lastWave = w; this.send('g', Object.assign({ t: 'wave' }, w)); }
@@ -82,18 +83,19 @@ class ArenaCore {
     // the dog
     const G = this.dog; if (G) { G.t -= dt; if (G.t <= 0) { this.dog = null; if (Math.hypot(G.tx - P.x, G.ty - P.y) < 3 * AR_T) { this.revealT = 1; this.send('a', { t: 'bark', x: P.x, y: P.y }); } else this.send('g', { t: 'sniff' }); } }
     // cameras: one look = 1 s on the guard's map
-    if (!P.h) { const c = this.camSees(P.x, P.y); if (c) { if (!c.seen) this.send('t', { t: 'seen' }); c.seen = 1; this.revealT = Math.max(this.revealT, 1); } }
+    for (const c of this.cams) c.rest = Math.max(0, (c.rest || 0) - dt);
+    if (!P.h && this.t > AR_SAFE) { const c = this.camSees(P.x, P.y); if (c && !c.rest) { this.send('t', { t: 'seen' }); c.rest = 3; this.revealT = Math.max(this.revealT, .7); } }   // a camera gives a glimpse, then rests 3 s
     // the catch: 1.2 s in the light (half speed in a bush); the meter drains when he gets out
     // the light only shows him; to catch, the guard has to focus it (narrower, half speed) and hold him for a second
     const inL = this.lit(P.x, P.y);
-    if (inL && this.focus) this.meter += dt * (P.h ? .5 : 1); else this.meter = Math.max(0, this.meter - dt * .6);
+    if (inL && this.focus && this.t > AR_SAFE) this.meter += dt * (P.h ? .5 : 1); else this.meter = Math.max(0, this.meter - dt * (inL ? .2 : .45));
     if (this.meter >= AR_CATCH) { this.gp += 2 + Math.floor((this.dur - this.t) / 10); this.end('caught'); return; }
     if (this.t >= this.dur) { this.end('time'); return; }
     // what each side may see
     this.tp_t = (this.tp_t || 0) - dt;
     if (this.tp_t <= 0) { this.tp_t = .1;
       if (inL) this.litT = this.t;   // after the beam slides off him the guard still sees him for half a second (not in a bush)
-      const vis = inL || this.revealT > 0 || this.radarT > 0;
+      const vis = this.t > AR_SAFE && (inL || this.revealT > 0 || this.radarT > 0);
       if (vis) { this.sentHid = 0; this.send('g', { t: 'tp', x: Math.round(P.x), y: Math.round(P.y), h: P.h, m: Math.round(this.meter / AR_CATCH * 100) }); }
       else if ((this.sentHid -= .1) <= 0) { this.sentHid = .5; this.send('g', { t: 'tp', hid: 1, m: Math.round(this.meter / AR_CATCH * 100) }); }
       if (D) { if (this.lit(D.x, D.y) || this.camSees(D.x, D.y)) this.send('g', { t: 'dp', x: Math.round(D.x), y: Math.round(D.y) }); }
