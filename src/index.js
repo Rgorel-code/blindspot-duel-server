@@ -357,7 +357,7 @@ export class Room {
       }
       if (m.t === 'loot' && st.played) {
         const now = Date.now(), d = m.door | 0;let v = [50, 100, 250].includes(m.v | 0) ? (m.v | 0) : 50;
-        if (st.doors.has(d) || st.doors.size >= 10 || now - st.lootAt < 1800) return;
+        if (st.doors.has(d) || st.doors.size >= 10 || now - st.lootAt < 1200) return;
         if (st.layout) { const h = st.layout.houses.find(a => a[0] === d), t = st.pos; if (!h || !t || Math.hypot(h[1] * 32 + 16 - t.x, (h[2] + 1) * 32 + 16 - t.y) > 3 * 32) { st.bad++; return; } v = h[3]; }
         if (d === st.contract) v = Math.round(v * 1.5); if (v > 50 && d !== st.contract) st.bold = (st.bold || 0) + 1;
         st.doors.add(d); st.lootAt = now; st.bag += v;
