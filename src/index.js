@@ -5,7 +5,7 @@
    The server relays positions, owns the clock and the result. Each side reports its own moves (the guard "caught",
    the thief "loot"/"escape") and the server checks them: thief speed, escape only at the map edge, time between
    lootings, and a catch only when the searchlight or a camera was really near the thief. */
-const VER = 9, SETUP_MS = 45000, DUR_MS = 180000, MAX_LOOT = 3;
+const VER = 10, SETUP_MS = 45000, DUR_MS = 180000, MAX_LOOT = 3;
 const MAPS = [{ w: 768, h: 1120 }, { w: 768, h: 1120 }];          // village, market (world px)
 const CAMR = { bullet: 6.5 * 32, dome: 3 * 32, ptz: 7 * 32 };
 const MAX_SPEED = 120, EDGE = 48, LOOT_GAP = 2500;
@@ -25,7 +25,7 @@ export default {
     }
     if (url.pathname === '/town') { const r = await env.RANK.get(env.RANK.idFromName('global')).fetch('https://rank/town?di=' + (url.searchParams.get('di') | 0)); return new Response(await r.text(), { headers: { 'content-type': 'application/json', 'access-control-allow-origin': '*' } }); }
     if (url.pathname === '/live') { const r = await env.LOBBY.get(env.LOBBY.idFromName('lobby')).fetch('https://lobby/live'); return new Response(await r.text(), { headers: Object.assign({ 'content-type': 'application/json' }, CORS) }); }
-    if (url.pathname === '/stats' || url.pathname === '/ghosts' || url.pathname === '/ghost' || url.pathname === '/factions') {
+    if (url.pathname === '/stats' || url.pathname === '/ghosts' || url.pathname === '/ghost' || url.pathname === '/factions' || url.pathname === '/tree') {
       if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
       const r = await env.RANK.get(env.RANK.idFromName('global')).fetch('https://rank' + url.pathname + url.search, req.method === 'POST' ? { method: 'POST', body: await req.text() } : undefined);
       return new Response(await r.text(), { headers: Object.assign({ 'content-type': 'application/json' }, CORS) });
@@ -85,6 +85,8 @@ export class Rank {
     this.sql.exec('CREATE TABLE IF NOT EXISTS st (ts INTEGER, th TEXT, gd TEXT, esc INTEGER, bank INTEGER, time INTEGER)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS gh (ts INTEGER, di INTEGER, name TEXT, path TEXT)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS fw (season INTEGER, f TEXT, pts INTEGER, PRIMARY KEY (season, f))');
+    this.sql.exec('CREATE TABLE IF NOT EXISTS tree (k TEXT PRIMARY KEY, n INTEGER)');
+    this.sql.exec('CREATE TABLE IF NOT EXISTS treel (id TEXT, day INTEGER, n INTEGER, PRIMARY KEY (id, day))');
     this.sql.exec('CREATE TABLE IF NOT EXISTS tg (wk INTEGER, di INTEGER, id TEXT, name TEXT, n INTEGER, PRIMARY KEY (wk, di, id))');
   }
   season() { const d = new Date(); return d.getUTCFullYear() * 12 + d.getUTCMonth(); }     // a season = a calendar month
@@ -106,6 +108,13 @@ export class Rank {
     }
     if (url.pathname === '/fw' && req.method === 'POST') { const b = await req.json(), f = b.f === 'g' ? 'g' : b.f === 't' ? 't' : null; if (f) this.sql.exec('INSERT INTO fw (season,f,pts) VALUES (?,?,?) ON CONFLICT(season,f) DO UPDATE SET pts=pts+excluded.pts', this.season(), f, Math.max(0, Math.min(10, b.pts | 0))); return Response.json({}); }
     if (url.pathname === '/factions') { const o = { season: this.season(), g: 0, t: 0 }; for (const r of this.sql.exec('SELECT f,pts FROM fw WHERE season=?', this.season())) o[r.f] = r.pts; return Response.json(o); }
+    if (url.pathname === '/tree') {                                 // the shared Christmas tree: ornaments from every player
+      const d = new Date(), k = 'xmas' + (d.getUTCMonth() === 11 ? d.getUTCFullYear() : d.getUTCFullYear() - 1);
+      if (req.method === 'POST') { const b = await req.json(), id = clean(b.id, 24) || 'anon', day = Math.floor(Date.now() / 86400000); let n = Math.max(0, Math.min(200, b.n | 0));
+        const used = ([...this.sql.exec('SELECT n FROM treel WHERE id=? AND day=?', id, day)][0] || { n: 0 }).n; n = Math.max(0, Math.min(n, 600 - used));
+        if (n) { this.sql.exec('INSERT INTO treel (id,day,n) VALUES (?,?,?) ON CONFLICT(id,day) DO UPDATE SET n=n+excluded.n', id, day, n); this.sql.exec('INSERT INTO tree (k,n) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET n=n+excluded.n', k, n); } }
+      const r = [...this.sql.exec('SELECT n FROM tree WHERE k=?', k)][0]; return Response.json({ k, n: r ? r.n : 0 });
+    }
     if (url.pathname === '/elo') { const id = clean(url.searchParams.get('id'), 24); const r = id ? [...this.sql.exec('SELECT elo FROM p WHERE id=?', id)][0] : null; return Response.json({ elo: r ? r.elo : 1000 }); }
     if (url.pathname === '/stat' && req.method === 'POST') { const b = await req.json(); this.sql.exec('INSERT INTO st (ts,th,gd,esc,bank,time) VALUES (?,?,?,?,?,?)', Date.now(), clean(b.th, 12), clean(b.gd, 12), b.esc ? 1 : 0, b.bank | 0, b.time | 0); return Response.json({}); }
     if (url.pathname === '/stats') {
