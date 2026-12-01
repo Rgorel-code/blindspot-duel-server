@@ -5,7 +5,7 @@
    The server relays positions, owns the clock and the result. Each side reports its own moves (the guard "caught",
    the thief "loot"/"escape") and the server checks them: thief speed, escape only at the map edge, time between
    lootings, and a catch only when the searchlight or a camera was really near the thief. */
-const VER = 7, SETUP_MS = 30000, DUR_MS = 180000, MAX_LOOT = 3;
+const VER = 8, SETUP_MS = 30000, DUR_MS = 180000, MAX_LOOT = 3;
 const MAPS = [{ w: 768, h: 1120 }, { w: 768, h: 1120 }];          // village, market (world px)
 const CAMR = { bullet: 6.5 * 32, dome: 3 * 32, ptz: 7 * 32 };
 const MAX_SPEED = 120, EDGE = 48, LOOT_GAP = 2500;
@@ -24,7 +24,8 @@ export default {
       return env.STREET.get(env.STREET.idFromName('global')).fetch(req);
     }
     if (url.pathname === '/town') { const r = await env.RANK.get(env.RANK.idFromName('global')).fetch('https://rank/town?di=' + (url.searchParams.get('di') | 0)); return new Response(await r.text(), { headers: { 'content-type': 'application/json', 'access-control-allow-origin': '*' } }); }
-    if (url.pathname === '/stats' || url.pathname === '/ghosts' || url.pathname === '/ghost') {
+    if (url.pathname === '/live') { const r = await env.LOBBY.get(env.LOBBY.idFromName('lobby')).fetch('https://lobby/live'); return new Response(await r.text(), { headers: Object.assign({ 'content-type': 'application/json' }, CORS) }); }
+    if (url.pathname === '/stats' || url.pathname === '/ghosts' || url.pathname === '/ghost' || url.pathname === '/factions') {
       if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
       const r = await env.RANK.get(env.RANK.idFromName('global')).fetch('https://rank' + url.pathname + url.search, req.method === 'POST' ? { method: 'POST', body: await req.text() } : undefined);
       return new Response(await r.text(), { headers: Object.assign({ 'content-type': 'application/json' }, CORS) });
@@ -58,6 +59,10 @@ export class Lobby {
   }
   async alarm() { this.match(); }
   async fetch(req) {
+    const u = new URL(req.url);
+    if (u.pathname === '/live') { this.live = (this.live || []).filter(r => Date.now() - r.t < 9 * 60000); return Response.json(this.live.slice(-10)); }
+    if (u.pathname === '/live/add') { this.live = (this.live || []).filter(r => r.code !== u.searchParams.get('code')); this.live.push({ code: clean(u.searchParams.get('code'), 8), a: clean(u.searchParams.get('a'), 16), b: clean(u.searchParams.get('b'), 16), t: Date.now() }); return Response.json({}); }
+    if (u.pathname === '/live/del') { this.live = (this.live || []).filter(r => r.code !== u.searchParams.get('code')); return Response.json({}); }
     const pair = new WebSocketPair(), [client, server] = Object.values(pair);
     server.accept();
     const q = new URL(req.url).searchParams, name = clean(q.get('n') || 'Hráč', 16), id = clean(q.get('id'), 24);
@@ -79,6 +84,7 @@ export class Rank {
     try { this.sql.exec('ALTER TABLE p ADD COLUMN season INTEGER DEFAULT 0'); } catch (e) {}
     this.sql.exec('CREATE TABLE IF NOT EXISTS st (ts INTEGER, th TEXT, gd TEXT, esc INTEGER, bank INTEGER, time INTEGER)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS gh (ts INTEGER, di INTEGER, name TEXT, path TEXT)');
+    this.sql.exec('CREATE TABLE IF NOT EXISTS fw (season INTEGER, f TEXT, pts INTEGER, PRIMARY KEY (season, f))');
     this.sql.exec('CREATE TABLE IF NOT EXISTS tg (wk INTEGER, di INTEGER, id TEXT, name TEXT, n INTEGER, PRIMARY KEY (wk, di, id))');
   }
   season() { const d = new Date(); return d.getUTCFullYear() * 12 + d.getUTCMonth(); }     // a season = a calendar month
@@ -98,6 +104,8 @@ export class Rank {
       if (b.guard && b.guard.id) this.sql.exec('INSERT INTO tg (wk,di,id,name,n) VALUES (?,?,?,?,1) ON CONFLICT(wk,di,id) DO UPDATE SET n=n+1, name=excluded.name', wk, di, b.guard.id, b.guard.name || '');
       return Response.json({});
     }
+    if (url.pathname === '/fw' && req.method === 'POST') { const b = await req.json(), f = b.f === 'g' ? 'g' : b.f === 't' ? 't' : null; if (f) this.sql.exec('INSERT INTO fw (season,f,pts) VALUES (?,?,?) ON CONFLICT(season,f) DO UPDATE SET pts=pts+excluded.pts', this.season(), f, Math.max(0, Math.min(10, b.pts | 0))); return Response.json({}); }
+    if (url.pathname === '/factions') { const o = { season: this.season(), g: 0, t: 0 }; for (const r of this.sql.exec('SELECT f,pts FROM fw WHERE season=?', this.season())) o[r.f] = r.pts; return Response.json(o); }
     if (url.pathname === '/elo') { const id = clean(url.searchParams.get('id'), 24); const r = id ? [...this.sql.exec('SELECT elo FROM p WHERE id=?', id)][0] : null; return Response.json({ elo: r ? r.elo : 1000 }); }
     if (url.pathname === '/stat' && req.method === 'POST') { const b = await req.json(); this.sql.exec('INSERT INTO st (ts,th,gd,esc,bank,time) VALUES (?,?,?,?,?,?)', Date.now(), clean(b.th, 12), clean(b.gd, 12), b.esc ? 1 : 0, b.bank | 0, b.time | 0); return Response.json({}); }
     if (url.pathname === '/stats') {
@@ -144,13 +152,22 @@ export class Room {
   /* a match = 2 rounds with swapped roles. Each round: 30 s setup (characters, cameras, barriers), 3 min night.
      The thief banks what he carries out; caught or out of time = 0. Higher bank wins; ties: loot in the bag when caught,
      then the longer survival / faster escape; a full tie is a draw. */
-  constructor(ctx, env) { this.ctx = ctx; this.env = env; this.p = []; this.st = null; this.m = null; }
-  send(ws, o) { try { ws.send(json(o)); } catch (e) {} }
+  constructor(ctx, env) { this.ctx = ctx; this.env = env; this.p = []; this.st = null; this.m = null; this.sp = []; this.code = ''; }
+  spec(o) { if (!this.sp.length) return; const s = json(o); this.sp = this.sp.filter(w => { try { w.send(s); return true; } catch (e) { return false; } }); }
+  send(ws, o) { try { ws.send(json(o)); } catch (e) {} if (o && (o.t === 'act' || o.t === 'cams') && this.p.some(p => p.ws === ws)) this.spec(o); }
   other(ws) { return this.p.find(x => x.ws !== ws); }
   me(ws) { return this.p.find(x => x.ws === ws); }
   async fetch(req) {
     const pair = new WebSocketPair(), [client, server] = Object.values(pair);
     server.accept();
+    { const mm = new URL(req.url).pathname.match(/\/room\/([A-Z0-9]{4,8})/); if (mm) this.code = mm[1]; }
+    if (new URL(req.url).searchParams.get('spec') === '1') {         // a spectator: gets everything, sends nothing
+      if (!this.m || this.m.over || this.sp.length >= 20) { this.send(server, { t: 'full' }); server.close(1000, 'full'); return new Response(null, { status: 101, webSocket: client }); }
+      this.sp.push(server); const st = this.st, now = Date.now(), th = this.thief(), gd = this.p.find(p => p.role === 'guard');
+      this.send(server, { t: 'spec', round: this.m.round, seed: this.m.seed, di: this.m.di, thief: th ? th.name : '', guard: gd ? gd.name : '', phase: st.over ? 'rend' : st.played ? 'play' : 'setup', setupLeft: st.play - now, left: st.end - now, cams: st.cams, bars: st.bars, chars: st.chars, bag: st.bag, doors: [...st.doors], pos: st.pos });
+      server.addEventListener('close', () => { this.sp = this.sp.filter(w => w !== server); });
+      return new Response(null, { status: 101, webSocket: client });
+    }
     { const q0 = new URL(req.url).searchParams, id0 = clean(q0.get('id'), 24), back = this.m && !this.m.over && id0 && this.p.find(p => p.dc && p.id === id0);
       if (back) {                                            // the same player is back within 20 s: rebind and resync
         { const gap = Date.now() - back.dc; const st0 = this.st; if (st0 && !st0.over) { if (st0.played) st0.end += gap; else { st0.play += gap; st0.end += gap; } this.ctx.storage.setAlarm(st0.played ? st0.end : st0.play); } }
@@ -165,7 +182,7 @@ export class Room {
       } }
     if (this.p.length >= 2 || (this.m && this.m.over)) { this.send(server, { t: 'full' }); server.close(1000, 'full'); return new Response(null, { status: 101, webSocket: client }); }
     const q = new URL(req.url).searchParams;
-    const pl = { ws: server, name: clean(q.get('n') || 'Hráč', 16), id: clean(q.get('id'), 24), role: null, score: null };
+    const pl = { ws: server, name: clean(q.get('n') || 'Hráč', 16), id: clean(q.get('id'), 24), role: null, score: null, f: q.get('f') === 'g' ? 'g' : q.get('f') === 't' ? 't' : '' };
     this.p.push(pl);
     server.addEventListener('message', ev => this.onMsg(server, ev.data));
     server.addEventListener('close', () => { try { server.close(1000, 'bye'); } catch (e) {} this.onLeave(server); });
@@ -181,6 +198,8 @@ export class Room {
     this.st = { t0: now, play: now + SETUP_MS, end: now + SETUP_MS + DUR_MS, bag: 0, doors: new Set(), lootAt: 0, over: false, played: false, cams: [], bars: [], chars: {}, pos: null, spot: null, bad: 0, spray: {}, decoys: 0, radar: 0, lay: {}, layout: null };
     for (const p of this.p) { const o = this.other(p.ws); this.send(p.ws, { t: 'start', v: VER, round: m.round, rounds: 2, role: p.role, opp: o.name, seed: m.seed, di: m.di, setup: SETUP_MS, dur: DUR_MS, mine: p.score, theirs: o.score, now }); }
     this.ctx.storage.setAlarm(this.st.play);
+    this.spec({ t: 'start', round: m.round, role: 'spec', seed: m.seed, di: m.di, setup: SETUP_MS, dur: DUR_MS, opp: '', thief: this.thief().name, guard: this.p.find(p => p.role === 'guard').name });
+    if (m.round === 1 && this.code) { try { const P = this.p; this.env.LOBBY.get(this.env.LOBBY.idFromName('lobby')).fetch('https://lobby/live/add?code=' + this.code + '&a=' + encodeURIComponent(P[0].name) + '&b=' + encodeURIComponent(P[1].name)).catch(() => {}); } catch (e) {} }
   }
   async alarm() {
     const st = this.st; if (!st || !this.m || this.m.over) return;
@@ -190,7 +209,8 @@ export class Room {
     if (st.over) return;
     if (!st.played && now >= st.play - 50) {
       st.played = true;st.bars = st.bars.slice(0, 1);
-      for (const p of this.p) this.send(p.ws, { t: 'play', cams: st.cams, bars: st.bars, chars: st.chars });
+      for (const p of this.p) this.send(p.ws, { t: 'play', cams: st.cams, bars: st.bars, chars: st.chars, skins: st.skins || {} });
+      this.spec({ t: 'play', cams: st.cams, bars: st.bars, chars: st.chars, skins: st.skins || {} });
       this.ctx.storage.setAlarm(st.end);
       return;
     }
@@ -205,7 +225,7 @@ export class Room {
     let m; try { m = JSON.parse(data); } catch (e) { return; }
     const me = this.me(ws), op = this.other(ws), st = this.st; if (!me || !st || st.over || !this.m || this.m.over) return;
     if (m.t === 'ping') return this.send(ws, { t: 'pong', c: m.c, now: Date.now() });
-    if (m.t === 'pick' && !st.played) { const c = clean(m.c, 12); st.chars[me.role] = c; return; }
+    if (m.t === 'pick' && !st.played) { const c = clean(m.c, 12); st.chars[me.role] = c; st.skins = st.skins || {}; if (m.s) st.skins[me.role] = clean(m.s, 10); return; }
     if (m.t === 'layout' && !st.played && Array.isArray(m.houses) && Array.isArray(m.exits)) {   // both clients derive the same layout from the seed
       st.lay[me.role] = { h: m.h | 0, houses: m.houses.slice(0, 10).map(a => [a[0] | 0, a[1] | 0, a[2] | 0, [50, 100, 250].includes(a[3] | 0) ? a[3] | 0 : 50]), exits: m.exits.slice(0, 6).map(e => (Array.isArray(e) ? e : []).slice(0, 24).map(q => [q[0] | 0, q[1] | 0])) };
       const g = st.lay.guard, t = st.lay.thief;
@@ -217,7 +237,7 @@ export class Room {
     if (me.role === 'guard') {
       if (m.t === 'cams' && Array.isArray(m.cams) && (!st.played || m.move)) { st.cams = m.cams.slice(0, 7).map(c => [c[0] | 0, c[1] | 0, +c[2] || 0, ['bullet', 'dome', 'ptz'].includes(c[3]) ? c[3] : 'bullet']); if (st.played && op) this.send(op.ws, { t: 'cams', cams: st.cams }); return; }
       if (m.t === 'bars' && !st.played && Array.isArray(m.bars)) { st.bars = m.bars.slice(0, 2).map(v => v | 0); return; }
-      if (m.t === 'spot') { st.spot = { x: +m.x || 0, y: +m.y || 0, on: !!m.on }; if (op) this.send(op.ws, { t: 'spot', x: st.spot.x, y: st.spot.y, on: st.spot.on, w: m.w ? 1 : 0 }); return; }
+      if (m.t === 'spot') { st.spot = { x: +m.x || 0, y: +m.y || 0, on: !!m.on }; const o = { t: 'spot', x: st.spot.x, y: st.spot.y, on: st.spot.on, w: m.w ? 1 : 0 }; if (op) this.send(op.ws, o); this.spec(o); return; }
       if (m.t === 'flash' && op) return this.send(op.ws, { t: 'flash' });
       if (m.t === 'act' && st.played) {
         if (m.k === 'radar' && st.radar < 3) { st.radar++; if (op) this.send(op.ws, { t: 'act', k: 'radar' }); }
@@ -233,13 +253,14 @@ export class Room {
         if (st.played && st.layout && st.layout.walk && st.layout.cols) { const L = st.layout, c = L.cols, tx = Math.floor(x / 32), ty = Math.floor((y - 8) / 32), ok = (a, b) => a >= 0 && b >= 0 && a < c && L.walk[b * c + a] === '1';
           if (!ok(tx, ty) && !ok(tx + 1, ty) && !ok(tx - 1, ty) && !ok(tx, ty + 1) && !ok(tx, ty - 1)) { st.bad++; if (st.bad > 8) return this.endRound(false, 'cheat'); return; } }
         st.pos = { x: Math.max(0, Math.min(mp.w, x)), y: Math.max(0, Math.min(mp.h, y)), t: now };
-        if (op) this.send(op.ws, { t: 'pos', x: st.pos.x, y: st.pos.y, d: m.d, m: m.m, s: m.s, h: m.h ? 1 : 0 });
+        { const o = { t: 'pos', x: st.pos.x, y: st.pos.y, d: m.d, m: m.m, s: m.s, h: m.h ? 1 : 0 }; if (op) this.send(op.ws, o); this.spec(o); }
         return;
       }
       if (m.t === 'act' && st.played) {                         // thief tricks: checked, then relayed to the guard
         const k = m.k, t = st.pos, num = v => Math.round(+v || 0);
         if (k === 'hide') { if (op) this.send(op.ws, { t: 'act', k, on: m.on ? 1 : 0 }); return; }
         if (k === 'sprint') { if (op) this.send(op.ws, { t: 'act', k }); return; }
+        if (k === 'tap') { const i = m.i | 0, c = st.cams[i]; if (c && t && Math.hypot(c[0] * 32 + 16 - t.x, c[1] * 32 + 14 - (t.y - 14)) < 3.4 * 32 + 24 && op) this.send(op.ws, { t: 'act', k, i }); return; }
         if (k === 'hack') { const until = Date.now() + 6000; st.cams.forEach((c, i) => st.spray[i] = until); if (op) this.send(op.ws, { t: 'act', k }); return; }
         if (k === 'noise') { if (t && Math.hypot(num(m.x) - t.x, num(m.y) - t.y) < 7 * 32 + 40 && op) this.send(op.ws, { t: 'act', k, x: num(m.x), y: num(m.y) }); return; }
         if (k === 'decoy') { if (st.decoys < 2 && t) { st.decoys++; if (op) this.send(op.ws, { t: 'act', k, x: t.x, y: t.y, s: num(m.s) }); } return; }
@@ -252,7 +273,7 @@ export class Room {
         if (st.layout) { const h = st.layout.houses.find(a => a[0] === d), t = st.pos; if (!h || !t || Math.hypot(h[1] * 32 + 16 - t.x, (h[2] + 1) * 32 + 16 - t.y) > 3 * 32) { st.bad++; return; } v = h[3]; }
         st.doors.add(d); st.lootAt = now; st.bag += v;
         const o = { t: 'loot', n: st.doors.size, door: d, v, bag: st.bag };
-        if (op) this.send(op.ws, o); this.send(ws, o); return;
+        if (op) this.send(op.ws, o); this.send(ws, o); this.spec(o); return;
       }
       if (m.t === 'escape' && st.played && st.bag >= 100) {
         const t = st.pos, mp = MAPS[this.m.di];if (!t) return;
@@ -272,6 +293,8 @@ export class Room {
     try { const gd = this.p.find(p => p.role === 'guard'); this.env.RANK.get(this.env.RANK.idFromName('global')).fetch('https://rank/town', { method: 'POST', body: json({ di: this.m.di, doors: [...st.doors], guard: why === 'caught' && gd ? { id: gd.id, name: gd.name } : null }) }).catch(() => {}); } catch (e) {}
     try { this.env.RANK.get(this.env.RANK.idFromName('global')).fetch('https://rank/stat', { method: 'POST', body: json({ th: st.chars.thief || '', gd: st.chars.guard || '', esc: escaped, bank: escaped ? st.bag : 0, time }) }).catch(() => {}); } catch (e) {}
     for (const p of this.p) this.send(p.ws, { t: 'rend', round: this.m.round, thief: th ? th.name : '', you: p === th, bank: escaped ? st.bag : 0, bag: st.bag, time, why });
+    this.spec({ t: 'rend', round: this.m.round, thief: th ? th.name : '', you: false, bank: escaped ? st.bag : 0, bag: st.bag, time, why });
+    try { const gd = this.p.find(p => p.role === 'guard'), f = escaped ? (th && th.f) : (gd && gd.f), pts = escaped ? 1 + Math.floor(st.bag / 100) : why === 'caught' ? 2 : 1; if (f) this.env.RANK.get(this.env.RANK.idFromName('global')).fetch('https://rank/fw', { method: 'POST', body: json({ f, pts }) }).catch(() => {}); } catch (e) {}
     if (this.m.round < 2) { st.next = Date.now() + 7000; this.ctx.storage.setAlarm(st.next); }
     else this.finish();
   }
@@ -296,6 +319,8 @@ export class Room {
     const r = W && !this.m.unranked ? await this.rank(W, L) : null;
     for (const p of this.p) { const o = this.other(p.ws); this.send(p.ws, { t: 'end', why: 'match', draw: !W, you: p === W, mine: p.score, theirs: o ? o.score : null, opp: o ? o.name : '', unranked: this.m.unranked ? 1 : 0, elo: r ? (p === W ? r.win : r.lose) : null, d: r ? (p === W ? r.d : -(r.dl || r.d)) : null }); }
     for (const p of this.p) try { p.ws.close(1000, 'over'); } catch (e) {}
+    this.spec({ t: 'end', why: 'spec' }); for (const w of this.sp) try { w.close(1000, 'over'); } catch (e) {}
+    if (this.code) try { this.env.LOBBY.get(this.env.LOBBY.idFromName('lobby')).fetch('https://lobby/live/del?code=' + this.code).catch(() => {}); } catch (e) {}
   }
   async onLeave(ws) {
     const me = this.me(ws); if (!me) return;
