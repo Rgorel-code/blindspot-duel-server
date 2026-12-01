@@ -1,3 +1,4 @@
+import { ArenaRoom } from './arena.js';
 /* Blindspot Bandits — live duel server (guard vs thief), Cloudflare Workers + Durable Objects.
    /lobby          quick match: the first two waiting players get a fresh room code
    /room/CODE      one duel; a friend can join the same CODE
@@ -5,7 +6,7 @@
    The server relays positions, owns the clock and the result. Each side reports its own moves (the guard "caught",
    the thief "loot"/"escape") and the server checks them: thief speed, escape only at the map edge, time between
    lootings, and a catch only when the searchlight or a camera was really near the thief. */
-const VER = 13, SETUP_MS = 45000, DUR_MS = 180000, MAX_LOOT = 3;
+const VER = 14, SETUP_MS = 45000, DUR_MS = 180000, MAX_LOOT = 3;
 const MAPS = [{ w: 768, h: 1120 }, { w: 768, h: 1120 }];          // village, market (world px)
 const CAMR = { bullet: 6.5 * 32, dome: 3 * 32, ptz: 7 * 32 };
 const MAX_SPEED = 120, EDGE = 48, LOOT_GAP = 2500;
@@ -36,6 +37,8 @@ export default {
     if (req.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 });
     if (url.pathname === '/lobby') return env.LOBBY.get(env.LOBBY.idFromName('lobby')).fetch(req);
     if (url.pathname === '/rank') return env.RANK.get(env.RANK.idFromName('global')).fetch(req);
+    const ma = url.pathname.match(/^\/arena\/([A-Z0-9]{4,8})$/);
+    if (ma) return env.ROOM.get(env.ROOM.idFromName('A-' + ma[1])).fetch(req);
     const m = url.pathname.match(/^\/room\/([A-Z0-9]{4,8})$/);
     if (m) return env.ROOM.get(env.ROOM.idFromName(m[1])).fetch(req);
     return new Response('not found', { status: 404 });
@@ -51,11 +54,11 @@ export class Lobby {
   match() {
     const now = Date.now(); this.q = this.q.filter(p => p.ws.readyState === 1);
     for (let i = 0; i < this.q.length; i++) for (let j = i + 1; j < this.q.length; j++) {
-      const a = this.q[i], b = this.q[j]; if (a.id && a.id === b.id) continue;
+      const a = this.q[i], b = this.q[j]; if (a.id && a.id === b.id) continue; if ((a.mode || '') !== (b.mode || '')) continue;
       const win = w => 150 + 100 * Math.floor((now - w.t) / 5000);
       if (Math.abs(a.elo - b.elo) <= Math.max(win(a), win(b))) {
         this.q = this.q.filter(p => p !== a && p !== b); const room = code();
-        for (const [x, y] of [[a, b], [b, a]]) { try { x.ws.send(json({ t: 'match', room, opp: y.name, oe: Math.round(y.elo) })); x.ws.close(1000, 'matched'); } catch (e) {} }
+        for (const [x, y] of [[a, b], [b, a]]) { try { x.ws.send(json({ t: 'match', room, opp: y.name, oe: Math.round(y.elo), arena: a.mode === 'arena' ? 1 : 0 })); x.ws.close(1000, 'matched'); } catch (e) {} }
         return this.match();
       }
     }
@@ -72,7 +75,7 @@ export class Lobby {
     server.accept();
     const q = new URL(req.url).searchParams, name = cleanName(q.get('n') || 'Hráč', 16), au = await authId(this.env, clean(q.get('id'), 24), q.get('sig')), id = au.id;
     if (au.sig) server.send(json({ t: 'sig', sig: au.sig }));
-    const me = { ws: server, name, id, t: Date.now(), elo: await this.elo(id) };
+    const me = { ws: server, name, id, t: Date.now(), elo: await this.elo(id), mode: q.get('mode') === 'arena' ? 'arena' : '' };
     this.q = this.q.filter(p => !(id && p.id === id)); this.q.push(me);
     server.send(json({ t: 'wait', n: this.q.length }));
     const off = () => { this.q = this.q.filter(p => p !== me); };
@@ -210,6 +213,13 @@ export class Room {
       this.send(server, { t: 'spec', round: this.m.round, seed: this.m.seed, di: this.m.di, thief: th ? th.name : '', guard: gd ? gd.name : '', phase: st.over ? 'rend' : st.played ? 'play' : 'setup', setupLeft: st.play - now, left: st.end - now, cams: st.cams, bars: st.bars, chars: st.chars, bag: st.bag, doors: [...st.doors], pos: st.pos });
       server.addEventListener('message', ev => { try { const m = JSON.parse(ev.data); const st = this.st; if (m.t === 'vote' && st && st.played && !st.over && st.vote && ['car', 'bark', 'alarm'].includes(m.k) && !st.vote.who.has(server)) { st.vote.who.add(server); st.vote.n[m.k] = (st.vote.n[m.k] || 0) + 1; } } catch (e) {} });
       server.addEventListener('close', () => { this.sp = this.sp.filter(w => w !== server); });
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    if (new URL(req.url).pathname.startsWith('/arena/')) {
+      if (!this.ar) this.ar = new ArenaRoom(this);
+      const qa = new URL(req.url).searchParams; let id = '';
+      if (qa.get('spec') !== '1') { const au = await authId(this.env, clean(qa.get('id'), 24), qa.get('sig')); id = au.id; if (au.sig) this.send(server, { t: 'sig', sig: au.sig }); }
+      this.ar.join(server, qa, id, cleanName(qa.get('n') || 'Hráč', 16), clean);
       return new Response(null, { status: 101, webSocket: client });
     }
     const q00 = new URL(req.url).searchParams, au = await authId(this.env, clean(q00.get('id'), 24), q00.get('sig'));   // once per connection: the first call may claim the id
