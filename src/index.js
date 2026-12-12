@@ -6,7 +6,7 @@ import { ArenaRoom } from './arena.js';
    The server relays positions, owns the clock and the result. Each side reports its own moves (the guard "caught",
    the thief "loot"/"escape") and the server checks them: thief speed, escape only at the map edge, time between
    lootings, and a catch only when the searchlight or a camera was really near the thief. */
-const VER = 15, SETUP_MS = 45000, DUR_MS = 180000, MAX_LOOT = 3;
+const VER = 16, SETUP_MS = 45000, DUR_MS = 180000, MAX_LOOT = 3;
 const MAPS = [{ w: 768, h: 1120 }, { w: 768, h: 1120 }];          // village, market (world px)
 const CAMR = { bullet: 6.5 * 32, dome: 3 * 32, ptz: 7 * 32 };
 const MAX_SPEED = 120, EDGE = 48, LOOT_GAP = 2500;
@@ -28,6 +28,7 @@ export default {
       return env.STREET.get(env.STREET.idFromName('global')).fetch(req);
     }
     if (url.pathname === '/town') { const r = await env.RANK.get(env.RANK.idFromName('global')).fetch('https://rank/town?di=' + (url.searchParams.get('di') | 0)); return new Response(await r.text(), { headers: { 'content-type': 'application/json', 'access-control-allow-origin': '*' } }); }
+    if (url.pathname === '/arstat' || url.pathname === '/arstat/add') { const r = await env.LOBBY.get(env.LOBBY.idFromName('lobby')).fetch('https://lobby' + url.pathname + url.search); return new Response(await r.text(), { headers: Object.assign({ 'content-type': 'application/json' }, CORS) }); }
     if (url.pathname === '/alive') { const r = await env.LOBBY.get(env.LOBBY.idFromName('lobby')).fetch('https://lobby/alive'); return new Response(await r.text(), { headers: Object.assign({ 'content-type': 'application/json' }, CORS) }); }
     if (url.pathname === '/live') { const r = await env.LOBBY.get(env.LOBBY.idFromName('lobby')).fetch('https://lobby/live'); return new Response(await r.text(), { headers: Object.assign({ 'content-type': 'application/json' }, CORS) }); }
     if (['/stats', '/ghosts', '/ghost', '/factions', '/tree', '/report', '/dghost', '/async', '/elo', '/err', '/errs'].includes(url.pathname)) {
@@ -71,6 +72,15 @@ export class Lobby {
     const u = new URL(req.url);
     if (u.pathname === '/live') { this.live = (this.live || []).filter(r => Date.now() - r.t < 9 * 60000); return Response.json(this.live.slice(-10)); }
     if (u.pathname === '/live/add') { this.live = (this.live || []).filter(r => r.code !== u.searchParams.get('code')); this.live.push({ code: clean(u.searchParams.get('code'), 8), a: clean(u.searchParams.get('a'), 16), b: clean(u.searchParams.get('b'), 16), t: Date.now() }); return Response.json({}); }
+    if (u.pathname === '/arstat/add') {   // arena balance: anonymous round outcomes (mode, why, points, seconds, safes, bot level)
+      const q = u.searchParams, m = q.get('m') === 'online' ? 'online' : 'bot', w = ['caught', 'escape', 'time'].includes(q.get('w')) ? q.get('w') : 'other';
+      const st = (await this.ctx.storage.get('arstat')) || {}, b = st[m] = st[m] || { n: 0, caught: 0, escape: 0, time: 0, other: 0, pts: 0, secs: 0, safes: 0, sk: {} };
+      b.n++; b[w]++; b.pts += Math.max(0, Math.min(99, q.get('p') | 0)); b.secs += Math.max(0, Math.min(120, q.get('t') | 0)); b.safes += Math.max(0, Math.min(9, q.get('k') | 0));
+      if (m === 'bot' && q.get('s')) { const k = String(Math.round(Math.max(0, Math.min(100, q.get('s') | 0)) / 10) * 10), s = b.sk[k] = b.sk[k] || { n: 0, caught: 0 }; s.n++; if (w === 'caught') s.caught++; }
+      st.since = st.since || new Date().toISOString().slice(0, 10); await this.ctx.storage.put('arstat', st); return Response.json({ ok: 1 }); }
+    if (u.pathname === '/arstat') { const st = (await this.ctx.storage.get('arstat')) || {}, out = { since: st.since || null };
+      for (const m of ['bot', 'online']) { const b = st[m]; if (!b || !b.n) continue; out[m] = { rounds: b.n, caughtPct: Math.round(b.caught / b.n * 100), escapePct: Math.round(b.escape / b.n * 100), timePct: Math.round(b.time / b.n * 100), avgPts: +(b.pts / b.n).toFixed(1), avgSecs: Math.round(b.secs / b.n), avgSafes: +(b.safes / b.n).toFixed(1), byBotLevel: b.sk }; }
+      return Response.json(out); }
     if (u.pathname === '/alive') { this.alive = (this.alive || []).filter(r => Date.now() - r.t < 6 * 60000); return Response.json(this.alive.slice(-10)); }
     if (u.pathname === '/alive/add') { this.alive = (this.alive || []).filter(r => r.code !== u.searchParams.get('code')); this.alive.push({ code: clean(u.searchParams.get('code'), 8), a: clean(u.searchParams.get('a'), 16), b: clean(u.searchParams.get('b'), 16), map: +u.searchParams.get('map') || 0, t: Date.now() }); return Response.json({}); }
     if (u.pathname === '/alive/del') { this.alive = (this.alive || []).filter(r => r.code !== u.searchParams.get('code')); return Response.json({}); }
